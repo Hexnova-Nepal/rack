@@ -711,7 +711,8 @@ test('emulators: found where people keep them, and the right one picked for each
   const own = E.pick('psx', found, { exe: 'C:\\Tools\\epsxe\\ePSXe.exe', args: '-nogui -loadbin "{rom}"' });
   assert.deepStrictEqual([own.id, own.name, own.args], ['custom', 'ePSXe', '-nogui -loadbin "{rom}"']);
   // the choices Settings offers for a console
-  assert.deepStrictEqual(E.options('psx', found).map((o) => E.label(o)), ['RetroArch · SwanStation', 'DuckStation']);
+  assert.deepStrictEqual(E.options('psx', found).map((o) => E.label(o)), ['DuckStation', 'RetroArch · SwanStation'], 'best first, whatever order the folders were read in');
+  assert.deepStrictEqual(E.options('psx', [...found].reverse()).map((o) => E.label(o)), ['DuckStation', 'RetroArch · SwanStation']);
   // the command line
   const snes = E.command(E.pick('snes', found), 'D:\\roms\\snes\\Super Mario World (USA).sfc');
   assert.deepStrictEqual(snes.args, ['-f', '-L', path.join(path.dirname(ra), 'cores', 'snes9x_libretro.dll'), 'D:\\roms\\snes\\Super Mario World (USA).sfc']);

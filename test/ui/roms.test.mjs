@@ -35,7 +35,7 @@ const page1 = await p.evaluate(() => ({
   saves: [...document.querySelectorAll('.panel h2')].some((h) => h.textContent === 'Saves'),
 }));
 assert.strictEqual(page1.tag, 'PlayStation game');
-assert.deepStrictEqual(page1.opens, ['Same as other PS1 games: DuckStation', 'RetroArch · SwanStation', 'DuckStation', 'Choose program…']);
+assert.deepStrictEqual(page1.opens, ['Same as other PS1 games: DuckStation', 'DuckStation', 'RetroArch · SwanStation', 'Choose program…']);
 assert.strictEqual(page1.saves, false);
 await p.selectOption('#f-emu', { label: 'RetroArch · SwanStation' }); await p.waitForTimeout(300);
 assert.deepStrictEqual((await calls(p, 'emuGame'))[0], ['r23', 'retroarch|C:\\RetroArch-Win64\\retroarch.exe|swanstation']);

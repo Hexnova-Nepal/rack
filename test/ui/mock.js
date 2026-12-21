@@ -64,7 +64,7 @@
   const SYS = {
     snes: { short: 'SNES', name: 'Super Nintendo', def: 0, options: [opt('retroarch', RA, 'snes9x', 'RetroArch · Snes9x'), opt('retroarch', RA, 'bsnes', 'RetroArch · bsnes')], art: true },
     gba: { short: 'GBA', name: 'Game Boy Advance', def: 0, options: [opt('retroarch', RA, 'mgba', 'RetroArch · mGBA'), opt('mgba', 'C:\\Emulators\\mGBA\\mGBA.exe', '', 'mGBA')], art: true },
-    psx: { short: 'PS1', name: 'PlayStation', def: 1, options: [opt('retroarch', RA, 'swanstation', 'RetroArch · SwanStation'), opt('duckstation', 'C:\\Emulators\\DuckStation\\duckstation-qt-x64-ReleaseLTCG.exe', '', 'DuckStation')], needs: 'BIOS', art: true },
+    psx: { short: 'PS1', name: 'PlayStation', def: 0, options: [opt('duckstation', 'C:\\Emulators\\DuckStation\\duckstation-qt-x64-ReleaseLTCG.exe', '', 'DuckStation'), opt('retroarch', RA, 'swanstation', 'RetroArch · SwanStation')], needs: 'BIOS', art: true },
     gc: { short: 'GameCube', name: 'GameCube', options: [], suggest: { id: 'dolphin', name: 'Dolphin', site: 'https://dolphin-emu.org/download/' }, art: true },
     n64: { short: 'N64', name: 'Nintendo 64', options: [], suggest: { id: 'retroarch', name: 'RetroArch', site: 'https://www.retroarch.com/?page=platforms' }, art: true },
     saturn: { short: 'Saturn', name: 'Sega Saturn', options: [], suggest: { id: 'retroarch', name: 'RetroArch', site: 'https://www.retroarch.com/?page=platforms' }, needs: 'BIOS', art: true },

@@ -211,7 +211,10 @@ function pick(sys, found, choice) {
   return null;
 }
 
-/** Every way this PC can play a system's games: [{ id, name, exe, core? }], for the choice in Settings. */
+/**
+ * Every way this PC can play a system's games: [{ id, name, exe, core? }], for the choice in Settings.
+ * Best first, the order Rack picks in, whatever order the folders were read in.
+ */
 function options(sys, found) {
   const out = [];
   for (const f of found) {
@@ -220,7 +223,9 @@ function options(sys, found) {
     if (e.id === 'retroarch') { for (const c of (CORES[sys] || []).filter((x) => (f.cores || []).includes(x))) out.push({ id: e.id, name: e.name, exe: f.exe, core: c }); }
     else if ((e.systems || []).includes(sys)) out.push({ id: e.id, name: e.name, exe: f.exe });
   }
-  return out;
+  const prefer = PREFER[sys] || [], cores = CORES[sys] || [];
+  const rank = (o) => { const i = prefer.indexOf(o.id); return (i < 0 ? 99 : i) * 100 + (o.core ? cores.indexOf(o.core) : 0); };
+  return out.map((o, i) => [o, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(([o]) => o);
 }
 
 /** "RetroArch · Snes9x", "DuckStation" */
