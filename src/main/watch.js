@@ -14,9 +14,10 @@ class FolderWatch {
    * known(id): folders of games already in the library, as lower-case paths; changes inside them
    *   (saves, logs, updates) don't count.
    * canCheck(): false while a check would be unwelcome (a game is running); it is tried again later.
+   * relevant(id, file): false for a change that can't be a new game (an emulator's save next to its ROMs).
    */
-  constructor({ onQuiet, known = () => [], canCheck = () => true, quietMs = 45000, gapMs = 120000, retryMs = 30000, watch = fs.watch, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout }) {
-    Object.assign(this, { onQuiet, known, canCheck, quietMs, gapMs, retryMs, watch, now, setTimer, clearTimer });
+  constructor({ onQuiet, known = () => [], canCheck = () => true, relevant = () => true, quietMs = 45000, gapMs = 120000, retryMs = 30000, watch = fs.watch, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout }) {
+    Object.assign(this, { onQuiet, known, canCheck, relevant, quietMs, gapMs, retryMs, watch, now, setTimer, clearTimer });
     this.map = new Map(); // id -> { path, watcher, timer, last, checked, dirty }
   }
 
@@ -50,6 +51,7 @@ class FolderWatch {
     const w = this.map.get(id);
     if (!w) return;
     if (file) {
+      if (!this.relevant(id, String(file))) return;
       const full = path.join(w.path, String(file)).toLowerCase();
       for (const dir of this.known(id)) if (dir && (full === dir || full.startsWith(dir.endsWith(path.sep) ? dir : dir + path.sep))) return;
     }

@@ -124,14 +124,19 @@ class Tracker {
     const seen = new Set();
     // programs of a game, but not its helpers (crash reporters, updaters, launchers' web views...)
     const useful = paths.filter((p) => !junkReason(path.basename(p, '.exe')));
+    // a program Rack started for a game counts for that game only: an emulator that is also in your
+    // library (Steam's RetroArch) doesn't time itself while it plays a ROM
+    const claimed = new Set();
+    for (const [id, e] of this.expected) {
+      const mine = useful.filter((p) => e.dirs.some((d) => p.startsWith(d + path.sep)));
+      if (mine.length) { seen.add(id); for (const p of mine) claimed.add(p); }
+      else if (!this.sessions.has(id) && now - e.since > 180000) { this.expected.delete(id); this.cb.onGiveUp(id); }
+    }
     for (const p of useful) {
+      if (claimed.has(p)) continue;
       let best = null;
       for (const f of this.folders) if (p.startsWith(f.dir + path.sep) && (!best || f.dir.length > best.dir.length)) best = f;
       if (best) seen.add(best.id);
-    }
-    for (const [id, e] of this.expected) {
-      if (useful.some((p) => e.dirs.some((d) => p.startsWith(d + path.sep)))) seen.add(id);
-      else if (!this.sessions.has(id) && now - e.since > 180000) { this.expected.delete(id); this.cb.onGiveUp(id); }
     }
     if (this.ignoreUntilGone) for (const id of [...this.ignoreUntilGone]) { if (seen.has(id)) seen.delete(id); else this.ignoreUntilGone.delete(id); }
     for (const id of seen) {

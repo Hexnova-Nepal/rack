@@ -98,7 +98,20 @@ async function folderSize(dir, budgetMs = 2500) {
 async function plan(game, ctx) {
   const dir = game.installDir;
   if (game.source === 'emulator') {
-    return { method: 'rom', title: 'Move the ROM file to the Recycle Bin', detail: game.rom };
+    // every file of the game: a .cue and its tracks, each disc, or a PS3 or Wii U game's folder
+    const files = [...new Set((game.romFiles && game.romFiles.length ? game.romFiles : [game.rom]).filter(Boolean))];
+    for (const f of files) {
+      let dir = false;
+      try { dir = fs.statSync(f).isDirectory(); } catch { /* gone already */ }
+      const why = dir && unsafeFolder(f, ctx);
+      if (why) return { method: 'none', title: 'Rack can’t uninstall this game safely', detail: `${why}. You can still remove it from your library.` };
+    }
+    const one = files.length === 1;
+    return {
+      method: 'rom', files,
+      title: one ? 'Move the ROM file to the Recycle Bin' : `Move the game’s ${files.length} files to the Recycle Bin`,
+      detail: one ? files[0] : `${path.basename(files[0])} and ${files.length - 1} more in ${path.dirname(files[0])}`,
+    };
   }
   if (game.source === 'steam' && game.sourceId) {
     return { method: 'steam', title: 'Steam will uninstall it', detail: 'Rack opens Steam’s uninstall window. Rack removes the game from your library once its folder is gone.', uri: `steam://uninstall/${game.sourceId}` };

@@ -70,6 +70,11 @@ jobs:
           if ($p.HasExited) { Write-Error "Rack quit on its own with code $($p.ExitCode)"; exit 1 }
           Get-Process Rack -ErrorAction SilentlyContinue | Stop-Process -Force
           Write-Host "Rack started and kept running"
+          # a new copy starts with Windows, hidden in the tray
+          $v = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'app.rack.launcher' -ErrorAction SilentlyContinue).'app.rack.launcher'
+          if (-not $v) { Write-Error "A new copy did not set itself to start with Windows"; exit 1 }
+          if ($v -notmatch '--hidden') { Write-Error "The startup entry doesn't start Rack hidden: $v"; exit 1 }
+          Write-Host "Starts with Windows: $v"
 
       - name: Check the window, the interface and the native helper
         shell: pwsh
@@ -92,10 +97,14 @@ jobs:
           $dir = Join-Path $env:LOCALAPPDATA 'Programs\Rack'
           if (-not (Test-Path (Join-Path $dir 'Rack.exe'))) { Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Programs') -ErrorAction SilentlyContinue; Write-Error "Rack.exe not found after installing"; exit 1 }
           if (-not (Test-Path (Join-Path $dir 'resources\app-update.yml'))) { Write-Error "app-update.yml missing, so updates would not work"; exit 1 }
+          # the installed copy's startup entry, as Rack writes it: uninstalling must take it away
+          $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          Set-ItemProperty -Path $run -Name 'app.rack.launcher' -Value ('"' + (Join-Path $dir 'Rack.exe') + '" --hidden')
           Start-Process -FilePath (Join-Path $dir 'Uninstall Rack.exe') -ArgumentList '/S' -Wait
           for ($i = 0; $i -lt 30 -and (Test-Path (Join-Path $dir 'Rack.exe')); $i++) { Start-Sleep -Seconds 1 }
           if (Test-Path (Join-Path $dir 'Rack.exe')) { Write-Error "Rack.exe still there after uninstalling"; exit 1 }
-          Write-Host "Installer and uninstaller work"
+          if ((Get-ItemProperty -Path $run -ErrorAction SilentlyContinue).PSObject.Properties.Name -contains 'app.rack.launcher') { Write-Error "Uninstalling left Rack in the programs Windows starts"; exit 1 }
+          Write-Host "Installer and uninstaller work, and the uninstaller removed the startup entry"
 
       - name: Keep the window screenshot
         if: always()

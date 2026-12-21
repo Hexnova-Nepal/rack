@@ -62,7 +62,7 @@ let S = null;           // the latest snapshot from the main process
 const ui = {
   view: 'home', arg: null, back: null,
   preview: null, newCollection: false, sel: new Set(), anchor: null,
-  sort: null, f: { source: '', status: '', genre: '' }, listSort: { key: 'name', dir: 1 },
+  sort: null, f: { source: '', status: '', genre: '', system: '' }, listSort: { key: 'name', dir: 1 },
   modal: null,
   detail: { id: null, draft: null, matches: null, matchError: null, confirmRemove: false, loading: false, uninstall: null, newAction: null },
   saves: {},
@@ -70,6 +70,8 @@ const ui = {
   setup: { state: 'idle', res: null, on: {} },
   found: { checked: null },
   stats: { period: 'days', data: null, table: false },
+  roms: null,             // the Add ROMs screen: see romsFresh()
+  adding: null,           // a folder whose games are being added: { path, phase, dirs }
 };
 
 /* ---------- appearance ---------- */
@@ -178,6 +180,9 @@ function ago(ms, short = false) {
   return d.toLocaleDateString([], { day: 'numeric', month: 'short', year: now.getFullYear() === d.getFullYear() ? undefined : 'numeric' });
 }
 const sourceLabel = (g) => (g.source === 'emulator' ? g.platform || 'Emulator' : SRC_SHORT[g.source] || 'Game');
+/** A ROM game's console, as main describes it: { id, short, name, using, options, needs, suggest }. */
+const sysOf = (g) => (g && g.system ? (S.systems || []).find((x) => x.id === g.system) || null : null);
+const fileName = (p) => String(p || '').split(/[\\/]/).pop();
 const runningIds = () => (S.running || []).map((r) => r.id);
 const isRunning = (g) => runningIds().includes(g.id);
 const isLaunching = (g) => S.launching.includes(g.id) && !isRunning(g);
@@ -193,13 +198,16 @@ const thumbUrl = (g) => (g && g.cover ? `${window.RACK_THUMB_BASE || 'rack://thu
 const artUrl = (g, w) => (w * (window.devicePixelRatio || 1) > 440 ? coverUrl(g) : thumbUrl(g));
 /** How wide a tile's cover can get, in CSS pixels, at the current cover size. */
 const tileW = () => ({ s: 142, m: 180, l: 236 })[(S && S.settings.coverSize) || 'm'] || 180;
+/** A cover clearly wider than a tile's 2:3 (box art of many consoles) shows whole, over a soft copy of itself. */
+const isWide = (g) => !!g.cover && Number(g.coverRatio) > 0.8;
 function coverHTML(g, { src = true, state = true, w = tileW() } = {}) {
+  const wide = isWide(g);
   const art = g.cover
-    ? `<img src="${artUrl(g, w)}" alt="" loading="lazy" decoding="async" draggable="false">`
+    ? `${wide ? `<img class="bk" src="${thumbUrl(g)}" alt="" loading="lazy" decoding="async" draggable="false">` : ''}<img src="${artUrl(g, w)}" alt="" loading="lazy" decoding="async" draggable="false">`
     : `<div class="ph" style="background:linear-gradient(160deg,hsl(${hue(g.name)} 26% 34%),hsl(${(hue(g.name) + 40) % 360} 30% 18%))">${esc(g.name)}</div>`;
   const st = !state ? '' : g.missing ? '<span class="state">Missing</span>' : isRunning(g) ? '<span class="state go">Playing</span>'
     : isLaunching(g) ? '<span class="state">Starting</span>' : isUninstalling(g) ? '<span class="state">Uninstalling</span>' : g.notInstalled ? '<span class="state">Not installed</span>' : '';
-  return `<div class="cover${g.missing ? ' missing' : ''}${g.notInstalled ? ' notinst' : ''}">${art}${src ? `<span class="src">${esc(sourceLabel(g))}</span>` : ''}${st}</div>`;
+  return `<div class="cover${wide ? ' wide' : ''}${g.missing ? ' missing' : ''}${g.notInstalled ? ' notinst' : ''}">${art}${src ? `<span class="src">${esc(sourceLabel(g))}</span>` : ''}${st}</div>`;
 }
 
 function tile(g, sub) {
@@ -382,6 +390,7 @@ function renderRail() {
   const sources = Object.keys(SRC).filter((s) => count((g) => visible(g) && g.source === s));
   const lists = LISTS.map(([k, label, icon, f]) => [k, label, icon, count((g) => (k === 'hidden' ? g.hidden : k === 'notinstalled' ? g.notInstalled && !g.hidden : visible(g)) && f(g))]).filter((l) => l[3] > 0 || (drag.active && STATUS_DROPS.includes(l[0])));
   const found = (S.found || []).length;
+  const consoles = (S.systems || []).map((sy) => [sy, count((g) => visible(g) && g.system === sy.id)]).filter(([, n]) => n > 0);
   $('#rail').innerHTML = `
     <div class="nav">${nav('home', null, 'home', 'Home', null, at('home'))}${nav('games', 'all', 'grid', 'All games', count(visible), at('games', 'all'))}${nav('games', 'fav', 'star', 'Favourites', count((g) => visible(g) && g.favourite), at('games', 'fav'))}${nav('stats', null, 'chart', 'Play stats', null, at('stats'))}
       ${found ? `<button class="${at('found') ? 'on' : ''}" data-act="go" data-view="found">${ic('sparkle')}<span>New games found</span><span class="badge">${found}</span></button>` : ''}</div>
@@ -391,6 +400,7 @@ function renderRail() {
       ${ui.newCollection ? '<input id="newcol" placeholder="Collection name" aria-label="New collection name" maxlength="60">' : `<button class="add" data-act="newCollection">${ic('plus')}<span>New collection</span></button>`}
     </div>
     ${sources.length ? `<div class="nav"><h3>Sources</h3>${sources.map((s) => nav('games', `s:${s}`, SRC_ICON[s], SRC[s], count((g) => visible(g) && g.source === s), at('games', `s:${s}`))).join('')}</div>` : ''}
+    ${consoles.length ? `<div class="nav"><h3>Consoles</h3>${consoles.map(([sy, n]) => nav('games', `y:${sy.id}`, 'chip', sy.short, n, at('games', `y:${sy.id}`), `title="${esc(sy.name)}"`)).join('')}</div>` : ''}
     <div class="nav foot">${nav('scan', null, 'scan', 'Scan for games', null, at('scan'))}${nav('settings', null, 'gear', 'Settings', null, at('settings'))}</div>`;
   const nc = $('#newcol');
   if (nc) {
@@ -485,7 +495,7 @@ function heroInfoHTML(g) {
     <dl class="facts">
       ${cell('Last played', esc(ago(g.lastPlayed)))}
       ${cell('Time played', `<span class="num">${esc(hoursLong(g.total))}</span>`)}
-      ${cell('From', esc(g.source === 'emulator' ? `${g.platform || 'Emulator'} emulator` : SRC[g.source]))}
+      ${cell('From', esc(g.source === 'emulator' ? (sysOf(g) ? sysOf(g).name : `${g.platform || 'Emulator'} emulator`) : SRC[g.source]))}
       ${cell('Genre', (g.genres || []).length ? esc(g.genres.slice(0, 2).join(', ')) : none)}
       ${cell('Released', g.year ? String(g.year) : none)}
       ${third}
@@ -519,17 +529,29 @@ function renderHeroInfo() {
   if (cap) { cap.textContent = ui.preview ? `${g.name}, ${hours(g.total)}` : ''; cap.parentElement.classList.toggle('named', !!ui.preview); }
 }
 
+/** 1.4 turned two things on for new copies. A copy from before gets asked once, here. */
+function offerBanner() {
+  const s = S.settings;
+  if ((s.offers || {}).defaults14 !== 'pending') return '';
+  const art = (s.wallpaper || {}).source === 'off', boot = !!S.app.autoStart && !s.startWithWindows;
+  if (!art && !boot) return '';
+  const what = art && boot ? 'your games’ artwork behind Rack’s screens, and Rack starting with Windows so it can time every game you play'
+    : art ? 'your games’ artwork behind Rack’s screens' : 'Rack starting with Windows, so it can time every game you play';
+  return `<div class="banner offer">${ic('sparkle')}<span><b>New in Rack 1.4:</b> ${what}. New copies of Rack have ${art && boot ? 'both' : 'it'} on. You can change ${art && boot ? 'them' : 'it'} any time in Settings.</span><span class="spacer"></span>
+    <button class="btn small ghost" data-act="offerNo">Not now</button><button class="btn small solid" data-act="offerYes">${art && boot ? 'Turn both on' : 'Turn it on'}</button></div>`;
+}
+
 function renderHome() {
   const f = featured();
   rackList = rackGames();
   const rest = f ? cartOf(rackList.indexOf(f)) : -1;
   const found = (S.found || []).length;
-  const banner = found ? `<div class="banner">${ic('sparkle')}<span><b>${found} new ${found === 1 ? 'game' : 'games'} found.</b> ${esc(S.found.slice(0, 3).map((x) => x.name).join(', '))}${found > 3 ? '…' : ''}</span><span class="spacer"></span><button class="btn small solid" data-act="go" data-view="found">Review</button></div>` : '';
+  const banner = offerBanner() + (found ? `<div class="banner">${ic('sparkle')}<span><b>${found} new ${found === 1 ? 'game' : 'games'} found.</b> ${esc(S.found.slice(0, 3).map((x) => x.name).join(', '))}${found > 3 ? '…' : ''}</span><span class="spacer"></span><button class="btn small solid" data-act="go" data-view="found">Review</button></div>` : '');
   if (!S.games.filter(visible).length) {
     return `${banner}<section class="hero welcome">
       <div><h1 class="title" style="font-size:56px;margin:0">Your rack is empty</h1>
         <p class="blurb">Rack finds games from Steam, Epic, GOG, Ubisoft, EA, Battle.net and Xbox on its own, and can look through any folder, drive or ROM collection.</p>
-        <div class="actions"><button class="btn solid big" data-act="go" data-view="scan">${ic('scan')}Scan for games</button><button class="btn big" data-act="addManual">Add one game</button></div></div>
+        <div class="actions"><button class="btn solid big" data-act="go" data-view="scan">${ic('scan')}Scan for games</button><button class="btn big" data-act="addFolder">${ic('folder')}Add a folder of games</button><button class="btn big" data-act="go" data-view="roms">${ic('chip')}Add ROMs</button></div></div>
       <div class="rackwrap"><div id="rackslot" data-rest="2"></div></div></section>`;
   }
   if (S.settings.homeLayout === 'desktop') return banner + renderDesktop();
@@ -678,6 +700,7 @@ function baseList() {
     return { list: S.games.filter((g) => visible(g) && (g.collections || []).includes(c.id)), title: c.name, col: c };
   }
   if (a.startsWith('s:')) { const s = a.slice(2); return { list: S.games.filter((g) => visible(g) && g.source === s), title: SRC[s] }; }
+  if (a.startsWith('y:')) { const id = a.slice(2), sy = (S.systems || []).find((x) => x.id === id); return { list: S.games.filter((g) => visible(g) && g.system === id), title: sy ? sy.name : 'Console' }; }
   if (a.startsWith('l:')) {
     const l = LISTS.find((x) => x[0] === a.slice(2));
     if (!l) return null;
@@ -689,7 +712,7 @@ function baseList() {
 
 function filtered(list) {
   const f = ui.f;
-  return list.filter((g) => (!f.source || g.source === f.source) && (!f.status || (f.status === 'none' ? !g.status : g.status === f.status)) && (!f.genre || (g.genres || []).includes(f.genre)));
+  return list.filter((g) => (!f.source || g.source === f.source) && (!f.system || g.system === f.system) && (!f.status || (f.status === 'none' ? !g.status : g.status === f.status)) && (!f.genre || (g.genres || []).includes(f.genre)));
 }
 
 function renderGames() {
@@ -706,6 +729,7 @@ function renderGames() {
   }
   const sources = [...new Set(all.map((g) => g.source))];
   const genres = [...new Set(all.flatMap((g) => g.genres || []))].sort();
+  const consoles = (S.systems || []).filter((sy) => all.some((g) => g.system === sy.id));
   const extra = b.col ? `<button class="btn small ghost" data-act="renameCollection" data-id="${b.col.id}">Rename</button><button class="btn small ghost warn" data-act="deleteCollection" data-id="${b.col.id}">Delete collection</button>` : '';
   const empty = ui.arg === 'fav' ? ['No favourites yet', 'Right-click a game and choose Favourite, or turn it on in its details.']
     : b.col ? ['This collection is empty', 'Right-click a game and choose Add to collection.']
@@ -720,8 +744,9 @@ function renderGames() {
     <div class="toolbar">
       ${sources.length > 1 ? fsel('source', 'Source', sources.map((s) => [s, SRC[s] || s])) : ''}
       ${b.listKey && ['playing', 'backlog', 'completed', 'dropped'].includes(b.listKey) ? '' : fsel('status', 'Status', [['none', 'No status'], ...STATUS.slice(1)])}
+      ${consoles.length > 1 ? fsel('system', 'Console', consoles.map((sy) => [sy.id, sy.name])) : ''}
       ${genres.length ? fsel('genre', 'Genre', genres.map((x) => [x, x])) : ''}
-      ${ui.f.source || ui.f.status || ui.f.genre ? '<button class="btn small ghost" data-act="clearFilters">Clear filters</button>' : ''}
+      ${ui.f.source || ui.f.status || ui.f.genre || ui.f.system ? '<button class="btn small ghost" data-act="clearFilters">Clear filters</button>' : ''}
       <span class="spacer"></span>
       ${view === 'covers' ? `<select data-act="sort" aria-label="Sort">${[['lastPlayed', 'Last played'], ['name', 'Name'], ['total', 'Time played'], ['added', 'Recently added'], ['year', 'Release year'], ['custom', 'Your order']].map(([v, l]) => `<option value="${v}" ${v === sort ? 'selected' : ''}>Sort: ${l}</option>`).join('')}</select>
         <div class="seg" role="group" aria-label="Cover size">${[['s', 'S'], ['m', 'M'], ['l', 'L']].map(([v, l]) => `<button aria-pressed="${(S.settings.coverSize || 'm') === v}" data-act="coverSize" data-v="${v}" title="${{ s: 'Small', m: 'Medium', l: 'Large' }[v]} covers">${l}</button>`).join('')}</div>` : ''}
@@ -743,7 +768,7 @@ const listRow = (g) => `<tr class="lrow${ui.sel.has(g.id) ? ' sel' : ''}" tabind
 
 function renderSearch() {
   const q = $('#search').value.trim().toLowerCase();
-  const list = sortGames(S.games.filter((g) => !g.hidden && (g.name.toLowerCase().includes(q) || (g.platform || '').toLowerCase() === q || (g.genres || []).some((x) => x.toLowerCase() === q) || (g.developer || '').toLowerCase().includes(q))), 'name');
+  const list = sortGames(S.games.filter((g) => !g.hidden && (g.name.toLowerCase().includes(q) || (g.platform || '').toLowerCase() === q || (((S.systems || []).find((sy) => sy.id === g.system) || {}).name || '').toLowerCase() === q || (g.genres || []).some((x) => x.toLowerCase() === q) || (g.developer || '').toLowerCase().includes(q))), 'name');
   vgSet(list, (g) => tile(g, `<small>${esc(sourceLabel(g))}${g.year ? ` · ${g.year}` : ''}</small>`));
   return `<div class="page"><div class="gridhead"><h1 class="title">Results for “${esc($('#search').value.trim())}”</h1><span>${list.length} ${list.length === 1 ? 'game' : 'games'}</span></div>
     ${list.length ? '<div class="grid" id="vgrid"></div>'
@@ -894,6 +919,28 @@ function actionsEditor(g) {
   </div>`;
 }
 
+/** A ROM game's emulator: the console's, or one of its own. */
+function emuField(g, rf) {
+  const sy = sysOf(g);
+  const folderOwn = rf && rf.kind === 'custom' && !g.emu;
+  const opts = sy ? sy.options : [];
+  const cur = g.emu ? [g.emu.id, g.emu.exe, g.emu.core || ''].join('|') : '';
+  const listed = !g.emu || opts.some((o) => o.key === cur);
+  const def = folderOwn ? `This folder’s emulator: ${fileName(rf.emulator)}` : sy ? `Same as other ${sy.short} games${sy.using ? `: ${sy.using}` : ''}` : 'Not set yet';
+  const none = sy && !sy.using && !g.emu && !folderOwn;
+  // what this game's emulator needs set up first, named for the emulator it really opens with
+  const mine = g.emu ? ((opts.find((o) => o.key === cur) || {}).label || fileName(g.emu.exe).replace(/\.exe$/i, '')) : sy && sy.using;
+  const needs = sy && sy.needsWhat && mine ? `Needs the console’s ${sy.needsWhat} set up in ${mine.split(' · ')[0]}` : '';
+  return `<div class="field"><label for="f-emu">Opens with</label><div class="emupick">
+      <select id="f-emu" data-act="gameEmu" data-id="${g.id}">
+        <option value="" ${g.emu ? '' : 'selected'}>${esc(def)}</option>
+        ${opts.map((o) => `<option value="${esc(o.key)}" ${g.emu && o.key === cur ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}
+        ${listed ? '' : `<option value="__keep" selected>${esc(fileName(g.emu.exe).replace(/\.exe$/i, ''))}</option>`}
+        <option value="pick">Choose program…</option></select>
+      ${none ? `<span class="warntext">No emulator found for ${esc(sy.name)} games. ${sy.coreHint ? `RetroArch can play them with a ${esc(sy.short)} core: in RetroArch, open Online Updater, then Core Downloader.` : sy.suggest ? `<button class="link" data-act="openSite" data-url="${esc(sy.suggest.site)}">Get ${esc(sy.suggest.name)}</button>, then <button class="link" data-act="emuRefresh">look again</button>.` : 'Choose one you have.'}</span>` : ''}
+      ${needs ? `<span class="muted" style="font-size:12px">${esc(needs)}.</span>` : ''}</div></div>`;
+}
+
 function renderDetail() {
   const g = byId(ui.arg);
   if (!g) { ui.view = 'home'; return renderHome(); }
@@ -916,7 +963,7 @@ function renderDetail() {
   return `<div class="page">
     <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap" data-gid="${g.id}">
       <button class="btn icon sm" data-act="back" aria-label="Back">${ic('back')}</button>
-      <h1 class="title" style="margin:0;font-size:34px">${esc(g.name)}</h1><span class="tag">${esc(emu ? `${g.platform || 'Emulator'} game` : SRC[g.source])}</span>
+      <h1 class="title" style="margin:0;font-size:34px">${esc(g.name)}</h1><span class="tag">${esc(emu ? `${sysOf(g) ? sysOf(g).name : g.platform || 'Emulator'} game` : SRC[g.source])}</span>
       ${g.missing ? '<span class="tag warn">Files not found</span>' : g.notInstalled ? '<span class="tag">Not installed</span>' : ''}
       ${g.hidden ? '<span class="tag">Hidden</span>' : ''}
       <span class="spacer"></span>
@@ -943,13 +990,13 @@ function renderDetail() {
           <div class="weeks" aria-label="Minutes played per week, last 12 weeks">${w.map((m, i) => `<i class="${i === 11 ? 'cur' : ''}" style="height:${Math.round((m / wmax) * 100)}%" title="${hours(m)}"></i>`).join('')}</div>
           <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--faint);margin-top:6px"><span>12 weeks ago</span><span>This week</span></div>
         </div>
-        ${g.notInstalled ? '' : savesPanel(g)}
+        ${g.notInstalled || emu ? '' : savesPanel(g)}
       </div>
-      <div class="panel"><h2 class="title">Game settings</h2><p>${esc(g.notInstalled ? 'In your Steam library, not installed on this PC.' : g.source === 'folder' ? `Found in ${g.installDir}` : viaStore ? `Installed in ${g.installDir}` : emu ? `ROM file: ${g.rom}` : `Added ${ago(g.added, true).toLowerCase()}`)}</p>
+      <div class="panel"><h2 class="title">Game settings</h2><p>${esc(g.notInstalled ? 'In your Steam library, not installed on this PC.' : g.source === 'folder' ? `Found in ${g.installDir}` : viaStore ? `Installed in ${g.installDir}` : emu ? `${(g.discs || []).length > 1 ? `${g.discs.length} discs. The first: ` : 'ROM file: '}${g.rom}` : `Added ${ago(g.added, true).toLowerCase()}`)}</p>
         <div class="field"><span>Status</span><div><div class="seg" role="group" aria-label="Status">${STATUS.map(([v, l]) => `<button aria-pressed="${(g.status || '') === v}" data-act="setStatus" data-id="${g.id}" data-v="${v}">${l === 'No status' ? 'None' : l}</button>`).join('')}</div></div></div>
         ${field('Name', 'name')}
         ${viaStore ? `<div class="field"><span>Launch</span><div class="input"><span class="static">Starts through ${esc(SRC[g.source])}. Change launch options there.</span></div></div>`
-          : emu ? `<div class="field"><span>Emulator</span><div class="input"><span class="static">${esc(rf ? rf.emulator : 'Not set')}</span></div></div>`
+          : emu ? emuField(g, rf)
             : `<div class="field"><label for="f-exe">Launch file</label><div class="input"><input id="f-exe" data-draft="exe" value="${esc(dr.exe)}"><button class="btn small" data-act="browseExe">Browse</button></div></div>
                ${field('Launch options', 'args', 'For example -windowed')}${field('Start in', 'cwd', 'Same folder as the launch file')}
                <div class="srow" style="border-top:0;padding-top:0"><b>Run as administrator</b><button class="toggle" role="switch" aria-checked="${dr.admin}" data-act="draftToggle" data-key="admin" aria-label="Run as administrator"></button><small>Only if the game won’t start without it</small></div>`}
@@ -1084,16 +1131,17 @@ function renderScan() {
         <div class="panel"><h2 class="title">Game stores</h2><p>Found from each store’s own records.</p>
           ${STORE_ORDER.map(row).join('')}
           <div style="margin-top:10px"><button class="btn small ghost" data-act="rescanStores">${ic('redo')}Check stores again</button></div></div>
-        <div class="panel"><h2 class="title">Emulators</h2><p>Point a ROM folder at the emulator that opens it.</p>
-          ${S.romFolders.map((r) => `<div class="srow"><b>${esc(r.path)}</b><button class="btn small ghost" data-act="romRemove" data-id="${r.id}">Remove</button><small>${esc(r.label)}: ${r.count ?? '?'} games. Opens with ${esc(r.emulator.split(/[\\/]/).pop())}</small></div>`).join('')}
-          ${f ? `<div style="margin-top:8px">
+        <div class="panel"><h2 class="title">ROMs</h2><p>Console games, opened with the emulators on this PC.</p>
+          ${S.romFolders.map(romFolderRow).join('')}
+          ${f ? `<div style="margin-top:8px"><p class="note" style="margin-top:0">One emulator for every file of the types you list. For consoles Rack knows, Add ROMs does this for you.</p>
             <div class="field"><span>ROM folder</span><div class="input"><span class="static">${esc(f.path || 'Not chosen')}</span><button class="btn small" data-act="romPick" data-key="path">Browse</button></div></div>
             <div class="field"><span>Emulator program</span><div class="input"><span class="static">${esc(f.emulator || 'Not chosen')}</span><button class="btn small" data-act="romPick" data-key="emulator">Browse</button></div></div>
             <div class="field"><label for="r-exts">File types</label><div class="input"><input id="r-exts" data-rom="exts" value="${esc(f.exts)}" placeholder=".sfc, .smc"></div></div>
             <div class="field"><label for="r-label">Label</label><div class="input"><input id="r-label" data-rom="label" value="${esc(f.label)}" placeholder="SNES" maxlength="12"></div></div>
             <div class="field"><label for="r-args">Launch options</label><div class="input"><input id="r-args" data-rom="args" value="${esc(f.args)}"></div><span class="muted" style="font-size:12px">{rom} is replaced by the game file. Most emulators need only "{rom}".</span></div>
             <div style="display:flex;gap:10px"><button class="btn solid" data-act="romSave">Save ROM folder</button><button class="btn ghost" data-act="romCancel">Cancel</button></div></div>`
-            : `<div style="margin-top:8px"><button class="btn" data-act="romNew">${ic('plus')}Add ROM folder</button></div>`}
+            : `<div style="margin-top:8px;display:grid;gap:8px;justify-items:start"><button class="btn" data-act="go" data-view="roms">${ic('plus')}Add a ROMs folder</button>
+                <button class="link" data-act="romNew">Use one emulator for a folder of any file type</button></div>`}
         </div>
       </div>
       <div class="panel">
@@ -1117,11 +1165,26 @@ function renderScan() {
           <thead><tr><th style="width:34px"></th><th>Game</th><th>Launch file</th><th>How Rack knows</th></tr></thead>
           <tbody>${shown.map(candRow).join('')}</tbody></table></div>
           <p class="muted" style="margin:12px 4px 0;font-size:13px">Showing ${shown.length} of ${all.length}. ${skipped ? `<button class="link" data-act="toggleSkipped">${sc.showSkipped ? 'Hide' : 'Show'} ${skipped} that don’t look like games</button>` : ''}</p>`
-          : S.folders.length ? '' : '<p class="muted" style="margin:0">Add the folders or drives where you keep games, for example D:\\\\ or D:\\\\Games.</p>'}
+          : S.folders.length ? '' : '<p class="muted" style="margin:0">Add the folders or drives where you keep games, for example D:\\ or D:\\Games.</p>'}
       </div>
     </div></div>
     <div class="footerbar">${footerHTML(total)}</div>`;
 }
+/** A ROM folder on the Scan screen: what it holds and how it is kept up to date. */
+function romFolderRow(r) {
+  const counts = Object.entries(r.counts || {}).sort((a, b) => b[1] - a[1]);
+  const what = r.kind === 'custom'
+    ? `${r.count ?? '?'} ${r.count === 1 ? 'game' : 'games'} (${esc((r.exts || []).join(', '))}), opened with ${esc(fileName(r.emulator))}`
+    : r.lastScan ? `${(r.count || 0).toLocaleString()} ${r.count === 1 ? 'game' : 'games'}${counts.length ? `: ${esc(counts.slice(0, 5).map(([id, n]) => `${(SYSNAMES[id] || id)} ${n}`).join(', '))}${counts.length > 5 ? '…' : ''}` : ''}${r.unknown ? `. ${r.unknown} ${r.unknown === 1 ? 'folder' : 'folders'} to place` : ''}` : 'Not scanned yet';
+  const how = !r.watch ? 'New ROMs here are added when you press Scan again.' : r.live ? 'New ROMs here are added as soon as they finish copying.' : 'New ROMs here are added within half an hour.';
+  return `<div class="folder romfolder"><div class="frow">${ic('chip')}<b title="${esc(r.path)}"><bdi>${esc(r.path)}</bdi></b><span class="spacer"></span>
+      ${r.kind === 'custom' ? '' : `<button class="btn small ghost" data-act="romsOpen" data-path="${esc(r.path)}">Consoles…</button>`}
+      <button class="btn small ghost" data-act="romsRescanFolder" data-id="${r.id}">Scan again</button><button class="btn small ghost" data-act="romRemove" data-id="${r.id}">Remove</button></div>
+    <small class="muted" style="display:block;margin:2px 0 6px 30px">${what}</small>
+    <label class="fwatch"><button class="toggle" role="switch" aria-label="Add new ROMs in ${esc(r.path)} by themselves" aria-checked="${!!r.watch}" data-act="romsWatch" data-id="${r.id}"></button><span>Add new ROMs by themselves</span><small>${esc(how)}</small></label></div>`;
+}
+const SYSNAMES = { nes: 'NES', fds: 'FDS', snes: 'SNES', n64: 'N64', gb: 'Game Boy', gbc: 'GBC', gba: 'GBA', nds: 'DS', n3ds: '3DS', gc: 'GameCube', wii: 'Wii', wiiu: 'Wii U', switch: 'Switch', vb: 'Virtual Boy', sms: 'Master System', gg: 'Game Gear', genesis: 'Genesis', segacd: 'Sega CD', s32x: '32X', saturn: 'Saturn', dreamcast: 'Dreamcast', psx: 'PS1', ps2: 'PS2', psp: 'PSP', ps3: 'PS3', xbox: 'Xbox', x360: 'Xbox 360', atari2600: 'Atari 2600', atari7800: 'Atari 7800', lynx: 'Lynx', pce: 'PC Engine', pcecd: 'PCE CD', ngp: 'NGP', ngpc: 'NGPC', ws: 'WonderSwan', wsc: 'WS Color' };
+
 function footerHTML(total) {
   return `<span class="muted">${total ? `${total} new ${total === 1 ? 'game' : 'games'} selected.` : 'Nothing new selected.'} Covers come from Steam and SteamGridDB after you add them.</span><span class="spacer"></span>
       <button class="btn ghost" data-act="go" data-view="home">Cancel</button><button class="btn solid" style="height:42px;padding:0 20px" data-act="addScanned" ${total ? '' : 'disabled'}>Add ${total || ''} ${total === 1 ? 'game' : 'games'}</button>`;
@@ -1129,7 +1192,7 @@ function footerHTML(total) {
 function scanTotal() {
   const sc = ui.scan, st = sc.stores;
   const newStore = st ? STORE_ORDER.reduce((n, k) => n + (st[k] && st[k].installed && sc.storesOn[k] !== false ? st[k].fresh : 0), 0) : 0;
-  const romNew = S.romFolders.reduce((n, rf) => n + Math.max(0, (rf.count || 0) - S.games.filter((g) => g.romFolderId === rf.id).length), 0);
+  const romNew = S.romFolders.filter((rf) => rf.pending).reduce((n, rf) => n + Math.max(0, (rf.count || 0) - S.games.filter((g) => g.romFolderId === rf.id).length), 0);
   return newStore + sc.checked.size + romNew;
 }
 function candRow(c) {
@@ -1177,6 +1240,129 @@ async function scanFolder(id) {
   render();
 }
 
+/* ---------- Add ROMs: one folder, every console in it ---------- */
+
+const romsFresh = (path = '') => ({ path, state: 'idle', res: null, progress: null, skip: new Set(), assign: {}, watch: true, touched: false, error: null, busy: false });
+const romsPlural = (n, one, many) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+
+/** Looks through the chosen folder (again), with the folders you placed by hand. */
+async function romsScan() {
+  const r = ui.roms;
+  if (!r || !r.path) return;
+  r.state = 'scanning'; r.progress = null; r.error = null;
+  if (ui.view === 'roms') render();
+  const res = await R.romsScan({ path: r.path, assign: r.assign });
+  if (ui.roms !== r) return; // you left, or picked another folder meanwhile
+  if (!res || res.error) { r.state = r.res ? 'done' : 'idle'; r.error = (res && res.error) || 'Rack couldn’t read that folder'; render(); return; }
+  r.res = res; r.state = 'done';
+  // a folder you added before keeps the consoles you left out, and its watching
+  if (res.existing && !r.touched) { r.skip = new Set(res.existing.skip); r.watch = res.existing.watch; }
+  if (ui.view === 'roms') render();
+}
+/** After an emulator changes: how each console of the scan opens now. */
+async function romsRefreshEmus() {
+  const r = ui.roms;
+  if (!r || !r.res) return;
+  const info = await R.emuInfo(r.res.systems.map((x) => x.id));
+  if (!Array.isArray(info) || ui.roms !== r) return;
+  r.res.systems = r.res.systems.map((x) => ({ ...x, ...(info.find((i) => i.id === x.id) || {}), games: x.games, have: x.have, sample: x.sample }));
+  if (ui.view === 'roms') render();
+}
+
+function romsProgressText(p) {
+  if (!p) return 'Looking through the folder…';
+  return `Looking through folders: ${romsPlural(p.dirs || 0, 'folder', 'folders')}, ${romsPlural(p.files || 0, 'possible game', 'possible games')} so far`;
+}
+
+function emuSelect(sy, act) {
+  const opts = sy.options || [];
+  return `<select data-act="${act}" data-sys="${esc(sy.id)}" aria-label="Emulator for ${esc(sy.name)} games">
+    <option value="" ${sy.chosen ? '' : 'selected'}>${esc(sy.chosen ? 'Rack’s pick' : `Rack’s pick: ${sy.using || 'none found'}`)}</option>
+    ${opts.map((o) => `<option value="${esc(o.key)}" ${sy.chosen && o.key === sy.usingKey ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}
+    <option value="pick">Choose program…</option></select>`;
+}
+/** How a console's games open, or what to do when nothing on this PC can open them. */
+function emuStatus(sy, act) {
+  if (!sy.using) {
+    const getIt = sy.suggest && !(sy.coreHint && sy.suggest.id === 'retroarch');
+    return `<div class="emuline"><span class="warntext">No emulator found</span>
+      ${getIt ? `<button class="link" data-act="openSite" data-url="${esc(sy.suggest.site)}">Get ${esc(sy.suggest.name)}</button>` : ''}
+      <button class="link" data-act="${act}Pick" data-sys="${esc(sy.id)}">Choose program…</button></div>
+      ${sy.coreHint ? `<small class="muted">RetroArch can play these with a ${esc(sy.short)} core: in RetroArch, open Online Updater, then Core Downloader.</small>` : ''}`;
+  }
+  return `<div class="emuline">${emuSelect(sy, act)}</div>`;
+}
+
+function renderRoms() {
+  if (!ui.roms) ui.roms = romsFresh();
+  const r = ui.roms, res = r.res, scanning = r.state === 'scanning';
+  const shown = res ? res.systems : [];
+  const chosen = shown.filter((x) => !r.skip.has(x.id));
+  const fresh = chosen.reduce((n, x) => n + Math.max(0, x.games - x.have), 0);
+  const noEmu = chosen.filter((x) => !x.using);
+  const head = `<div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
+      <button class="btn icon sm" data-act="back" aria-label="Back">${ic('back')}</button>
+      <h1 class="title" style="margin:0;font-size:34px">Add ROMs</h1></div>
+    <p style="margin:6px 0 0 52px;color:var(--soft);max-width:76ch">Choose the folder that holds your ROMs. Rack works out which console each game is for, finds the emulators on this PC, and adds the games with box art. A game on several discs shows once.</p>`;
+  const folder = `<div class="panel"><h2 class="title">ROMs folder</h2>
+      <div class="pathrow"><span class="pathtext${r.path ? '' : ' muted'}" title="${esc(r.path)}">${r.path ? `<bdi>${esc(r.path)}</bdi>` : 'No folder chosen yet'}</span>
+        ${scanning ? `<span class="bar" style="flex:0 0 80px"><i></i></span><button class="btn small ghost" data-act="romsStop">Stop</button>`
+          : `<button class="btn small${r.path ? '' : ' solid'}" data-act="romsPick">${ic('folder')}${r.path ? 'Change' : 'Choose folder'}</button>${r.path ? `<button class="btn small ghost" data-act="romsRescan">${ic('redo')}Look again</button>` : ''}`}</div>
+      ${scanning ? `<p class="muted" id="roms-progress" style="margin:10px 0 0">${esc(romsProgressText(r.progress))}</p>` : ''}
+      ${r.error ? `<p class="note warnnote">${esc(r.error)}</p>` : ''}
+      ${!r.path ? '<p class="note">One folder for everything works best, with a folder for each console inside: roms\\snes, roms\\psx and so on. Names like SNES, Super Nintendo, PS1 or PlayStation all work, and so do EmulationStation and EmuDeck folders.</p>' : ''}</div>`;
+  if (!res) return `<div class="page" style="padding-bottom:24px">${head}<div style="display:grid;gap:20px;margin-top:22px;max-width:980px">${folder}</div></div>`;
+
+  const rows = shown.map((x) => {
+    const on = !r.skip.has(x.id);
+    const sample = x.sample.slice(0, 3).join(', ') + (x.games > 3 ? '…' : '');
+    return `<div class="sysrow${on ? '' : ' off'}">
+      <button class="check" role="checkbox" aria-checked="${on}" aria-label="Add ${esc(x.name)} games" data-act="romsSys" data-sys="${esc(x.id)}">${on ? ic('check') : ''}</button>
+      <div class="sysname"><b>${esc(x.name)}</b><small>${romsPlural(x.games, 'game', 'games')}${x.have ? `, ${x.have.toLocaleString()} already in your library` : ''}. <bdi>${esc(sample)}</bdi></small>
+        ${x.art ? '' : '<small class="muted">No box art collection for this console: add covers yourself, or with a SteamGridDB key.</small>'}</div>
+      <div class="sysemu">${emuStatus(x, 'romsEmu')}${x.needs && x.using ? `<small class="muted">${esc(x.needs)}.</small>` : ''}</div></div>`;
+  }).join('');
+  const unknown = res.unknown || [], placed = res.placed || [];
+  const unk = unknown.length || placed.length ? `<div class="panel"><h2 class="title">Folders Rack couldn’t place</h2>
+      <p>These hold disc images or archives that more than one console uses, in folders whose names don’t say which. Choose the console and Rack adds them.</p>
+      ${unknown.map((u) => `<div class="srow"><b title="${esc(u.dir)}"><bdi>${esc(u.rel)}</bdi></b>
+        <select data-act="romsAssign" data-dir="${esc(u.dir)}" aria-label="Console for ${esc(u.rel)}"><option value="">Choose a console…</option>${u.choices.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}</select>
+        <small>${romsPlural(u.files, 'file', 'files')}: <bdi>${esc(u.sample.join(', '))}</bdi>${u.files > u.sample.length ? '…' : ''}</small></div>`).join('')}
+      ${placed.map((u) => `<div class="srow"><b title="${esc(u.dir)}"><bdi>${esc(u.rel)}</bdi></b><button class="btn small ghost" data-act="romsUnassign" data-dir="${esc(u.dir)}">Undo</button><small>You chose ${esc(u.name)}</small></div>`).join('')}</div>` : '';
+  const found = res.total
+    ? `<div class="panel"><h2 class="title">What Rack found</h2><p>${romsPlural(res.total, 'game', 'games')} for ${romsPlural(shown.length, 'console', 'consoles')}${res.stopped ? ', before you stopped it' : ''}. Untick a console to leave its games out.</p>
+        <div class="syslist">${rows}</div>
+        <div class="srow" style="margin-top:8px"><b>Add new ROMs by themselves</b><button class="toggle" role="switch" aria-checked="${r.watch}" data-act="romsWatchToggle" aria-label="Add new ROMs in this folder by themselves"></button><small>Games you put in this folder later join your library, with their box art.</small></div>
+        <p class="note">${noEmu.length ? `No emulator was found for ${esc(noEmu.map((x) => x.short).join(', '))}. Those games are added anyway: choose an emulator for them here or in Settings, under Emulators. ` : ''}Rack picks the best emulator it finds for each console. <button class="link" data-act="emuRefresh">Look for emulators again</button> after installing one.</p></div>`
+    : `<div class="panel"><h2 class="title">No games found</h2><p>Rack didn’t recognise any ROMs in that folder${unknown.length ? ', apart from the folders below' : ''}. It knows the file types of ${romsPlural(36, 'console', 'consoles')}, from the NES to the PlayStation 3. Arcade games (MAME) and computers such as DOS or the Amiga aren’t covered yet.</p></div>`;
+  const label = fresh ? `Add ${romsPlural(fresh, 'game', 'games')}` : res.existing ? 'Save' : 'Add games';
+  return `<div class="page" style="padding-bottom:24px">${head}
+    <div style="display:grid;gap:20px;margin-top:22px;max-width:980px">${folder}${found}${unk}</div></div>
+    <div class="footerbar"><span class="muted">${fresh ? `${romsPlural(fresh, 'new game', 'new games')} to add. Box art comes from the libretro collection after you add them.` : res.existing ? 'Nothing new to add. Save keeps the changes to this folder.' : 'Nothing new to add.'}</span><span class="spacer"></span>
+      <button class="btn ghost" data-act="back">Cancel</button><button class="btn solid" style="height:42px;padding:0 20px" data-act="romsAdd" ${(fresh || res.existing) && !scanning && !r.busy ? '' : 'disabled'}>${label}</button></div>`;
+}
+
+/* ---------- adding a folder of PC games straight away ---------- */
+
+async function addFolderNow() {
+  if (ui.adding) { toast('Rack is already adding the games of a folder'); return; }
+  ui.adding = { phase: 'pick' };
+  const r = await R.addFolder();
+  ui.adding = null;
+  renderDock();
+  if (!r) return;
+  if (r.error) { toast(r.error, 'warn'); return; }
+  if (!r.ok) return; // you closed the folder picker
+  const where = fileName(r.path.replace(/[\\/]+$/, '')) || r.path;
+  if (r.added) toast(`Added ${r.added === 1 ? r.names[0] : `${r.added} games`} from ${where}.${r.unsure ? ` ${r.unsure} more might be games: they’re waiting in New games found.` : ''} Covers are on the way.`);
+  else if (r.unsure) toast(`${r.unsure} possible ${r.unsure === 1 ? 'game is' : 'games are'} waiting in New games found.`);
+  else if (r.roms) {
+    const ok = await ask({ title: `${r.roms.toLocaleString()} ROMs in ${where}`, text: 'That folder has no PC games, but it has console games. Add them as ROMs? Rack works out which console each one is for, and the emulator that opens it.', confirm: 'Add as ROMs' });
+    if (ok) { ui.roms = romsFresh(r.path); go('roms'); romsScan(); }
+  } else if (r.have) toast(`The games in ${where} are already in your library`);
+  else toast(`Rack found no games in ${where}${r.stopped ? ' before you stopped it' : ''}`);
+}
+
 /* ---------- games found in the background ---------- */
 
 function renderFound() {
@@ -1215,9 +1401,10 @@ function renderSetup() {
     <div class="actions">
       <button class="btn solid big" data-act="setupAdd" ${total ? '' : 'disabled'}>${ic('plus')}Add ${total || ''} ${total === 1 ? 'game' : 'games'}</button>
       <button class="btn big" data-act="setupFolder">${ic('folder')}Scan a folder or drive</button>
+      <button class="btn big" data-act="setupRoms">${ic('chip')}Add ROMs</button>
       <button class="btn ghost big" data-act="setupSkip">Skip for now</button>
     </div>
-    <p class="note" style="margin-top:24px">Rack stays in the tray to time your games, even ones you start from Steam or a shortcut. You can change this in Settings.</p>
+    <p class="note" style="margin-top:24px">${S.settings.startWithWindows ? 'Rack starts with Windows and waits in the tray, so it can time every game you play, even ones you start from Steam or a shortcut.' : 'Rack stays in the tray to time your games, even ones you start from Steam or a shortcut.'} You can change this in Settings.</p>
   </div>`;
 }
 async function runSetupScan() {
@@ -1266,6 +1453,18 @@ function homePanel() {
   </div>`;
 }
 const setWall = (patch) => call(R.setSettings({ wallpaper: { ...wallCfg(), ...patch } }));
+function emulatorsPanel() {
+  const list = S.systems || [], found = (S.emulators || {}).found || [], searching = (S.emulators || {}).searching;
+  const custom = (sy) => { const c = (S.settings.emulators || {})[sy.id]; return c && c.id === 'custom' ? c : null; };
+  return `<div class="panel"><h2 class="title">Emulators</h2>
+    <p>${list.length ? 'How each console’s games start. Rack picks the best emulator it finds on this PC; choose another for a console here, or for one game on its page.' : 'Add your ROMs and Rack picks an emulator for each console.'}</p>
+    ${list.map((sy) => `<div class="sysrow"><div class="sysname"><b>${esc(sy.name)}</b><small>${romsPlural(sy.games, 'game', 'games')}</small></div>
+      <div class="sysemu">${emuStatus(sy, 'setEmu')}${sy.needs && sy.using ? `<small class="muted">${esc(sy.needs)}.</small>` : ''}
+        ${custom(sy) ? `<div class="input" style="margin-top:6px"><input data-emuargs="${esc(sy.id)}" value="${esc(custom(sy).args || '"{rom}"')}" aria-label="Options for ${esc(sy.name)} games" placeholder='"{rom}"'><button class="btn small" data-act="saveEmuArgs" data-sys="${esc(sy.id)}">Save</button></div><small class="muted">{rom} becomes the game’s file.</small>` : ''}</div></div>`).join('')}
+    <div class="field" style="margin-top:12px"><span>Found on this PC</span><div class="chips">${found.length ? found.map((e) => `<span class="tag" title="${esc(e.exe)}">${esc(e.name)}${e.id === 'retroarch' ? ` · ${e.cores} ${e.cores === 1 ? 'core' : 'cores'}` : ''}</span>`).join('') : `<span class="muted" style="font-size:12px">${searching ? 'Looking…' : 'None yet.'}</span>`}</div></div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn" data-act="emuRefresh" ${searching ? 'disabled' : ''}>${ic('redo')}${searching ? 'Looking for emulators…' : 'Look for emulators again'}</button><button class="btn ghost" data-act="go" data-view="roms">${ic('plus')}Add ROMs</button></div>
+    <p class="note">Rack looks where emulators are usually kept: Program Files, your Downloads, Desktop and Documents, folders named Emulators or Emulation on any drive, EmuDeck, Scoop and Steam. One somewhere else? Choose it with Choose program.</p></div>`;
+}
 
 function renderSettings() {
   const s = S.settings;
@@ -1320,6 +1519,7 @@ function renderSettings() {
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:6px"><button class="btn" data-act="getSteamKey">${ic('ext')}Get a free key</button>${s.steamApiKey ? `<button class="btn ghost" data-act="refreshOwned">${ic('redo')}Refresh now</button>` : ''}</div>
         ${tog('showNotInstalled', 'Show Steam games you own but haven’t installed', 'They appear under “Not installed”, not on Home', !s.steamApiKey)}
         <p class="note">Your key stays on this PC. For it to work, set “Game details” to Public in your Steam privacy settings.</p></div>
+      ${emulatorsPanel()}
       <div class="panel"><h2 class="title">Save backups</h2><p>Rack uses Ludusavi, a free open-source tool, to find and back up game saves. ${S.ludusavi.ready ? 'It’s set up.' : 'It isn’t set up yet.'}</p>
         ${S.ludusavi.ready ? `<div class="field"><span>Ludusavi</span><div class="input"><span class="static">${esc(S.ludusavi.path)}</span><button class="btn small" data-act="ludusaviPick">Change</button></div></div>`
           : `<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px"><button class="btn solid" data-act="ludusaviDownload">${ic('down')}Download Ludusavi from GitHub</button><button class="btn" data-act="ludusaviPick">I already have ludusavi.exe</button></div>`}
@@ -1370,6 +1570,13 @@ function renderDock() {
   for (const id of launching) {
     const g = byId(id);
     if (g) html += `<div class="nowbar"><span class="bar" style="flex:0 0 60px"><i></i></span><span>Starting <strong>${esc(g.name)}</strong>…</span></div>`;
+  }
+  const ad = ui.adding;
+  if (ad && ad.path) {
+    const where = fileName(String(ad.path).replace(/[\\/]+$/, '')) || ad.path;
+    html += `<div class="nowbar"><span class="bar" style="flex:0 0 60px"><i></i></span><span>Adding games from <strong>${esc(where)}</strong>…</span>
+      <span class="muted" id="adding-progress">${esc(ad.phase === 'roms' ? 'Checking for ROMs' : ad.phase === 'start' ? '' : progressText(ad))}</span><span class="spacer"></span>
+      <button class="btn small ghost" data-act="addFolderStop">Stop</button></div>`;
   }
   dock.innerHTML = html;
   document.body.style.setProperty('--dock-h', `${dock.offsetHeight}px`);
@@ -1522,7 +1729,7 @@ function render() {
   if (rackEl && rackEl.parentNode) rackEl.remove();
   const lost = vg.lost;
   vgSet([], null);
-  view.innerHTML = { home: renderHome, games: renderGames, detail: renderDetail, scan: renderScan, settings: renderSettings, search: renderSearch, found: renderFound, setup: renderSetup, stats: renderStats }[ui.view]();
+  view.innerHTML = { home: renderHome, games: renderGames, detail: renderDetail, scan: renderScan, settings: renderSettings, search: renderSearch, found: renderFound, setup: renderSetup, stats: renderStats, roms: renderRoms }[ui.view]();
   view.dataset.view = ui.view + (ui.arg || '');
   vgMount();               // gives the box its full height, so the scroll position can be put back
   view.scrollTop = keepScroll;
@@ -1536,7 +1743,7 @@ function render() {
 document.addEventListener('focusout', () => setTimeout(() => { if (pending && !editing()) render(); }, 0));
 
 function go(view, arg = null) {
-  if (ui.view !== view || ui.arg !== arg) { ui.back = { view: ui.view, arg: ui.arg }; ui.f = { source: '', status: '', genre: '' }; }
+  if (ui.view !== view || ui.arg !== arg) { ui.back = { view: ui.view, arg: ui.arg }; ui.f = { source: '', status: '', genre: '', system: '' }; }
   ui.view = view; ui.arg = arg; ui.preview = null; ui.point = null;
   if (view !== 'games' && view !== 'search') ui.sel.clear();
   if (view !== 'search') $('#search').value = '';
@@ -1544,6 +1751,7 @@ function go(view, arg = null) {
   if (view !== 'detail') ui.detail.id = null;
   if (view === 'found') ui.found.checked = null;
   if (view === 'stats') loadStats();
+  if (view === 'roms' && !ui.roms) ui.roms = romsFresh();
   render();
   $('#view').scrollTop = 0;
 }
@@ -1603,6 +1811,56 @@ const ACT = {
   openFolder: (el) => call(R.openFolder(el.dataset.id)),
   shortcut: async (el) => { const g = byId(el.dataset.id); if (await call(R.shortcut(el.dataset.id))) toast(`Shortcut for ${g.name} is on your desktop`); },
   addManual: async () => { const r = await call(R.addManual()); if (r && r.id) { S = await R.state(); go('detail', r.id); } },
+  // the top bar's Add games: a menu of the ways to add
+  addMenu: (el) => { const b = el.getBoundingClientRect(); R.addMenu({ x: b.left, y: b.bottom + 4 }); },
+  addFolder: () => addFolderNow(),
+  addFolderStop: () => R.addFolderStop(),
+  offerYes: () => call(R.offerDefaults(true), 'Turned on. You can change this any time in Settings.'),
+  offerNo: () => call(R.offerDefaults(false)),
+  openSite: (el) => call(R.openUrl(el.dataset.url)),
+  emuRefresh: async () => {
+    toast('Looking for emulators…');
+    const r = await call(R.emuRefresh());
+    if (r) { toast(r.found ? `Found ${r.found} ${r.found === 1 ? 'emulator' : 'emulators'}` : 'No emulators found. Choose one with Choose program.'); romsRefreshEmus(); }
+  },
+  setEmuPick: (el) => call(R.emuSet(el.dataset.sys, 'pick')),
+  saveEmuArgs: (el) => { const inp = document.querySelector(`[data-emuargs="${CSS.escape(el.dataset.sys)}"]`); if (inp) call(R.emuArgs(el.dataset.sys, inp.value.trim()), 'Saved'); },
+  // Add ROMs
+  romsPick: async () => {
+    const r = await call(R.romsPick());
+    if (!r || !r.ok) return;
+    ui.roms = romsFresh(r.path);
+    romsScan();
+  },
+  romsRescan: () => romsScan(),
+  romsStop: () => R.romsStop(),
+  romsOpen: (el) => { ui.roms = romsFresh(el.dataset.path); go('roms'); romsScan(); },
+  romsSys: (el) => {
+    const r = ui.roms, id = el.dataset.sys;
+    r.skip.has(id) ? r.skip.delete(id) : r.skip.add(id);
+    r.touched = true;
+    render();
+  },
+  romsWatchToggle: () => { ui.roms.watch = !ui.roms.watch; ui.roms.touched = true; render(); },
+  romsUnassign: (el) => { delete ui.roms.assign[el.dataset.dir]; romsScan(); },
+  romsEmuPick: async (el) => { const r = await call(R.emuSet(el.dataset.sys, 'pick')); if (r && r.ok) romsRefreshEmus(); },
+  romsAdd: async (el) => {
+    const r = ui.roms;
+    if (!r || !r.res || r.busy) return;
+    r.busy = true; el.disabled = true;
+    const out = await call(R.romsAdd({ path: r.path, assign: r.assign, skip: [...r.skip], watch: r.watch }));
+    r.busy = false;
+    if (!out) { render(); return; }
+    toast(out.added ? `Added ${romsPlural(out.added, 'game', 'games')}. Box art is on the way.` : 'Saved. Those games were already in your library.');
+    ui.roms = null;
+    go('games', 's:emulator');
+  },
+  romsRescanFolder: async (el) => {
+    toast('Looking for new ROMs…');
+    const r = await call(R.romsRescan(el.dataset.id));
+    if (r) toast(r.added ? `Added ${romsPlural(r.added, 'game', 'games')}` : `No new games. ${romsPlural(r.total, 'game', 'games')} in that folder.`);
+  },
+  romsWatch: (el) => { const on = el.getAttribute('aria-checked') !== 'true'; call(R.romsWatch(el.dataset.id, on), on ? 'Rack will add new ROMs in this folder by themselves' : 'New ROMs here will be added when you scan again'); },
   newCollection: () => { ui.newCollection = true; renderRail(); },
   renameCollection: async (el) => {
     const c = S.collections.find((x) => x.id === el.dataset.id);
@@ -1621,7 +1879,7 @@ const ACT = {
   // grid tools
   view: (el) => call(R.setSettings({ view: el.dataset.v })),
   coverSize: (el) => call(R.setSettings({ coverSize: el.dataset.v })),
-  clearFilters: () => { ui.f = { source: '', status: '', genre: '' }; render(); },
+  clearFilters: () => { ui.f = { source: '', status: '', genre: '', system: '' }; render(); },
   listSort: (el) => { const k = el.dataset.key; ui.listSort = { key: k, dir: ui.listSort.key === k ? -ui.listSort.dir : (k === 'name' || k === 'source' || k === 'status' ? 1 : -1) }; render(); },
   selClear: () => { ui.sel.clear(); syncSelection(); },
   selFav: () => { const ids = [...ui.sel]; const all = ids.every((id) => (byId(id) || {}).favourite); call(R.bulk(ids, { favourite: !all })); },
@@ -1744,6 +2002,7 @@ const ACT = {
   },
   setupFolder: async () => { await call(R.setSettings({ setupDone: true })); const r = await call(R.folderAdd()); go('scan'); if (r && r.id) { S = await R.state(); scanFolder(r.id); } },
   setupSkip: async () => { await call(R.setSettings({ setupDone: true })); go('home'); },
+  setupRoms: async () => { await call(R.setSettings({ setupDone: true })); ui.roms = romsFresh(); go('roms'); },
 
   // settings
   theme: (el) => call(R.setSettings({ theme: el.dataset.v })),
@@ -1823,6 +2082,18 @@ document.addEventListener('change', (e) => {
   if (el.dataset.act === 'filter') { ui.f[el.dataset.key] = el.value; el.blur(); render(); }
   if (el.dataset.act === 'addCol' && el.value) { ui.detail.draft.collections.push(el.value); el.blur(); render(); }
   if (el.dataset.act === 'exeChoice') ui.scan.exeChoice[el.dataset.id] = el.value;
+  // an emulator for a console (Settings, Add ROMs) or for one game; Choose program asks for a file, and cancelling it puts the menu back
+  if (el.dataset.act === 'setEmu' || el.dataset.act === 'romsEmu') {
+    const sys = el.dataset.sys, v = el.value, roms = el.dataset.act === 'romsEmu';
+    el.blur();
+    R.emuSet(sys, v).then((r) => { if (r && r.error) toast(r.error, 'warn'); if (roms) romsRefreshEmus(); render(); });
+  }
+  if (el.dataset.act === 'gameEmu' && el.value !== '__keep') {
+    const id = el.dataset.id, v = el.value;
+    el.blur();
+    R.emuGame(id, v).then((r) => { if (r && r.error) toast(r.error, 'warn'); else if (r && r.ok) toast('Saved'); render(); });
+  }
+  if (el.dataset.act === 'romsAssign' && el.value) { ui.roms.assign[el.dataset.dir] = el.value; el.blur(); romsScan(); }
   if (el.dataset.act === 'customAccent') call(R.setSettings({ accent: 'custom', accentCustom: el.value }));
   if (el.dataset.act === 'rackCount') call(R.setSettings({ rackCount: Number(el.value) }));
   if (el.dataset.act === 'quickKey') {
@@ -2126,10 +2397,26 @@ R.onScanProgress((p) => {
   const m = document.querySelector(`.folder[data-folder="${p.id}"] .muted`);
   if (m) m.textContent = progressText(p);
 });
-R.onState((s) => { S = s; render(); if (ui.view === 'stats') loadStats(); });
+R.onState((s) => { S = s; if (ui.view === 'stats') loadStats(); else render(); });
+R.onRomsProgress((p) => {
+  if (!ui.roms || ui.roms.state !== 'scanning') return;
+  ui.roms.progress = p;
+  const el = $('#roms-progress');
+  if (el) el.textContent = romsProgressText(p);
+});
+R.onAddFolderProgress((p) => {
+  if (p.phase === 'done') return; // the call's own answer tidies up
+  ui.adding = { ...p };
+  const el = $('#adding-progress');
+  if (el && p.phase !== 'start') el.textContent = p.phase === 'roms' ? 'Checking for ROMs' : progressText(p);
+  else renderDock();
+});
 R.onTheme(() => applyAppearance());
 R.onGo((v) => (typeof v === 'string' ? go(v) : go(v.view, v.arg)));
-R.onMenu(({ action, ids, id }) => {
+R.onMenu(({ action, ids, id, view }) => {
+  if (action === 'go') { if (view === 'roms') ui.roms = ui.roms && ui.roms.state === 'scanning' ? ui.roms : romsFresh(); go(view); }
+  if (action === 'addFolder') addFolderNow();
+  if (action === 'addManual') ACT.addManual();
   if (action === 'open') go('detail', ids[0]);
   if (action === 'deskAdd') deskAdd(ids || []);
   if (action === 'rackPin') pinToggle(ids || []);

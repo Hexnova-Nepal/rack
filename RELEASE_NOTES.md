@@ -1,3 +1,31 @@
+## What's new in Rack 1.4
+
+**ROMs, the easy way.** Choose Add games › Add ROMs and pick the folder that holds your ROMs. Rack works out which console each game is for, finds the emulators on your PC, and adds the games with their box art. There is nothing to set up per console.
+- 36 consoles, from the NES and Mega Drive to the PlayStation 3, Wii U and Switch. Rack goes by each file's type, the folder it's in (SNES, Super Nintendo, PS1, PlayStation, and the folder names EmulationStation and EmuDeck use), and for disc images, the disc's own header. A PlayStation disc and a Saturn disc in the same folder both land in the right place.
+- A game on several discs shows once and starts at disc 1. Emulators that can change discs get a playlist of all of them.
+- Box art comes from the libretro collection, in the right region. Box art that's wider than tall shows whole, instead of cut to fit.
+- Rack finds 33 emulators where people keep them: RetroArch (with whichever cores you have), DuckStation, PCSX2, Dolphin, PPSSPP, RPCS3, Cemu, Ryujinx, melonDS, Azahar, xemu, Xenia, Flycast and more. It picks the best one for each console, and you can choose another in Settings › Emulators, or for one game on its page. A console with no emulator gets a link to download one from its own site.
+- New ROMs you put in the folder are added by themselves.
+- Consoles get their own section in the sidebar, and a Console filter.
+
+**Add a folder's games straight away.** The top bar's Add games button is now a menu. "Add games from a folder…" scans the folder you choose and adds the games Rack is sure of at once. Anything it isn't sure of waits in New games found. If the folder holds ROMs instead, Rack offers to add them as ROMs.
+
+**Two settings are now on for new copies: games' artwork as the wallpaper, and starting with Windows.** Rack starts hidden in the tray, so it can time every game you play. If you're updating, Rack asks you once, on Home, whether you'd like them on. The portable version doesn't start with Windows unless you turn it on.
+
+**Fixed**
+- Pressing Add on the Scan screen added every ROM again, even ones you had removed.
+- "Find the game" on a ROM that had moved asked for a program, not the ROM.
+- Uninstalling a game made of several files (a .cue and its tracks, a .gdi, several discs) left the other files behind. They all go to the Recycle Bin now.
+- Uninstalling Rack left it in the list of programs Windows starts.
+- Settings could say Rack starts with Windows after you had turned it off in Task Manager.
+- ROM games showed a Saves panel, but Ludusavi doesn't cover ROMs.
+- A RetroArch in your Steam library was timed as a game of its own while it played a ROM.
+- Restoring a library backup from another PC changed whether this PC starts Rack with Windows.
+- The Play stats screen drew itself twice on every change.
+- The Scan screen showed D:\\ instead of D:\ in its example.
+
+---
+
 ## What's new in Rack 1.3
 
 **Faster with big libraries.** Rack now draws only the games you can see, and adds the rest as you scroll. With 2,000 games, opening All games, sorting, and every change to the library are five to twenty times quicker. Arrow keys, Shift-click, Ctrl + A and dragging still reach every game.

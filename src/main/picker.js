@@ -44,9 +44,10 @@ const INJECT = `(() => {
 })();`;
 
 /**
- * open({ parent, game, onPick(url, viewSession) -> Promise<true|string error>, searchUrl? }) -> window
+ * open({ parent, game, onPick(url, viewSession) -> Promise<true|string error>, searchUrl?, query?, tall? }) -> window
+ * query: what to search for; tall: start with tall pictures only (PC covers are tall, most console boxes aren't)
  */
-function open({ parent, game, onPick, searchUrl }) {
+function open({ parent, game, onPick, searchUrl, query: q0, tall: tall0 = true }) {
   const dark = nativeTheme.shouldUseDarkColors;
   const win = new BaseWindow({
     parent, modal: true, width: 1180, height: 820, minWidth: 760, minHeight: 520,
@@ -67,9 +68,9 @@ function open({ parent, game, onPick, searchUrl }) {
   layout();
   win.on('resize', layout);
 
-  const query = `${game.name} game cover`;
+  const query = q0 || `${game.name} game cover`;
   const url = (q, tall) => searchUrl ? searchUrl(q) : `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(q)}${tall ? '&tbs=iar:t' : ''}`;
-  let tall = true;
+  let tall = !!tall0;
   const say = (text, kind = '') => { if (!bar.webContents.isDestroyed()) bar.webContents.send('picker:status', { text, kind }); };
   let busy = false;
   async function pick(u, small) {

@@ -134,6 +134,11 @@ main { display: grid; grid-template-rows: 64px 1fr auto; min-height: 0; min-widt
 .cover .state { left: auto; right: 6px; top: 6px; bottom: auto; color: #ffb27f; }
 .cover .state.go { color: #fff; background: color-mix(in srgb, var(--accent) 85%, #000 0%); color: var(--accent-ink); }
 .cover.missing img, .cover.missing .ph, .cover.notinst img, .cover.notinst .ph { filter: grayscale(1) brightness(.62); }
+/* box art wider than the tile (most cartridge boxes): shown whole, over a soft, dimmed copy that fills the tile */
+.cover.wide img { object-fit: contain; }
+.cover.wide img.bk { object-fit: cover; transform: scale(1.15); filter: blur(14px) brightness(.55) saturate(1.2); }
+:root[data-effects="low"] .cover.wide img.bk { filter: brightness(.4); transform: none; }
+.cover.wide.missing img.bk, .cover.wide.notinst img.bk { filter: grayscale(1) blur(14px) brightness(.4); }
 
 /* ---------- hero ---------- */
 .hero { display: grid; grid-template-columns: 196px minmax(0, 1fr) clamp(360px, 30vw, 440px); gap: 34px; align-items: center; padding: 24px 28px 18px; border-bottom: 1px solid var(--line); }
@@ -487,3 +492,26 @@ body:has(#dock > *) .toasts { bottom: calc(16px + var(--dock-h, 56px)); }
   .facts { gap: 6px 20px; }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+/* ---------- 1.4: the Add games menu, Add ROMs, emulators ---------- */
+.top .btn .caret { width: 14px; height: 14px; margin: 0 -4px 0 -2px; opacity: .7; }
+.banner.offer { flex-wrap: wrap; }
+.banner.offer > span:not(.spacer) { flex: 1 1 420px; min-width: 0; }
+.syslist { display: grid; }
+.sysrow { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(240px, 360px); align-items: center; gap: 4px 14px; padding: 12px 0; border-top: 1px solid var(--line); }
+.panel > .sysrow:first-of-type, .syslist > .sysrow:first-child { border-top: 0; }
+.panel > .sysrow { grid-template-columns: minmax(0, 1fr) minmax(240px, 360px); }
+.sysrow.off .sysname, .sysrow.off .sysemu { opacity: .5; }
+.sysname { display: grid; gap: 2px; min-width: 0; }
+.sysname b { font-weight: 600; }
+.sysname small { color: var(--faint); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sysemu { display: grid; gap: 4px; justify-items: stretch; min-width: 0; }
+.sysemu small { font-size: 12px; }
+.emuline { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; min-width: 0; }
+.emuline select { width: 100%; }
+.emupick { display: grid; gap: 6px; }
+.emupick select { width: 100%; }
+.romfolder .frow b { min-width: 0; }
+@media (max-width: 1180px) { .sysrow { grid-template-columns: auto minmax(0, 1fr); } .sysrow .sysemu { grid-column: 2; } .panel > .sysrow { grid-template-columns: minmax(0, 1fr); } .panel > .sysrow .sysemu { grid-column: 1; } }
+.sysemu select, .panel .srow select, .panel .field .emupick select { height: 34px; border-radius: 8px; border: 1px solid var(--line); background: var(--raise); color: var(--ink); padding: 0 8px; max-width: none; }
+.panel .srow select { max-width: 260px; }

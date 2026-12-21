@@ -194,6 +194,24 @@ test('launch: plans, and the tracker times games started anywhere', () => {
   tr.tick(); tr.tick();
   assert.deepStrictEqual(events, [['start', 'a', true], ['end', 'a', true]]);
   tr.stop('nothing');
+
+  // a ROM started with an emulator that is also a game in the library (Steam's RetroArch): only the ROM is timed
+  const ra = path.join(dir, 'steamapps', 'common', 'RetroArch');
+  const lib2 = [{ id: 'ra', source: 'steam', installDir: ra, exe: path.join(ra, 'retroarch.exe') }, { id: 'smw', source: 'emulator', rom: path.join(dir, 'smw.sfc') }];
+  const ev2 = [];
+  const tr2 = new L.Tracker({ games: () => lib2, listRunning: () => running, onStart: (id, x) => ev2.push(['start', id, x.external]), onEnd: (id) => ev2.push(['end', id]), onGiveUp: () => {} });
+  tr2.schedule = () => {};
+  tr2.watch(lib2[1], path.join(ra, 'retroarch.exe'));
+  running = [path.join(ra, 'retroarch.exe').toLowerCase()];
+  tr2.tick();
+  assert.deepStrictEqual(ev2, [['start', 'smw', false]]);
+  running = [];
+  tr2.tick(); tr2.tick();
+  assert.deepStrictEqual(ev2, [['start', 'smw', false], ['end', 'smw']]);
+  // started from Steam, it is RetroArch's own time
+  running = [path.join(ra, 'retroarch.exe').toLowerCase()];
+  tr2.tick();
+  assert.deepStrictEqual(ev2.pop(), ['start', 'ra', true]);
 });
 
 /* ---------- uninstall safety ---------- */
@@ -483,6 +501,278 @@ test('watched folders: a check once the folder is quiet', () => {
   assert.strictEqual(closed.length, 3);
 });
 
+/* ---------- ROM fixtures: discs and cartridges with real headers ---------- */
+
+const sector = () => Buffer.alloc(2048);
+/** A plain ISO 9660 disc (2048-byte sectors) with SYSTEM.CNF holding text, named sysId. */
+function isoSectors(sysId, cnf) {
+  const secs = Array.from({ length: 24 }, sector);
+  const pvd = secs[16];
+  pvd[0] = 1; pvd.write('CD001', 1, 'latin1'); pvd[6] = 1; pvd.write(sysId.padEnd(32), 8, 'latin1');
+  pvd[156] = 34; pvd.writeUInt32LE(20, 156 + 2); pvd.writeUInt32LE(2048, 156 + 10);
+  if (cnf != null) {
+    const dir = secs[20], name = 'SYSTEM.CNF;1';
+    let i = 0;
+    for (const n of ['\0', '\x01']) { dir[i] = 34; dir.writeUInt32LE(20, i + 2); dir.writeUInt32LE(2048, i + 10); dir[i + 32] = 1; dir.write(n, i + 33, 'latin1'); i += 34; }
+    const len = 33 + name.length + (name.length % 2 ? 0 : 1);
+    dir[i] = len; dir.writeUInt32LE(21, i + 2); dir.writeUInt32LE(cnf.length, i + 10); dir[i + 32] = name.length; dir.write(name, i + 33, 'latin1');
+    secs[21].write(cnf, 0, 'latin1');
+  }
+  return secs;
+}
+/** The same sectors as a raw CD track (2352 bytes each), mode 1 or mode 2. */
+function rawTrack(secs, mode = 2) {
+  return Buffer.concat(secs.map((d) => {
+    const s = Buffer.alloc(2352);
+    Buffer.from([0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]).copy(s, 0);
+    s[15] = mode;
+    d.copy(s, mode === 2 ? 24 : 16);
+    return s;
+  }));
+}
+const bin = (bytes, size = 4096) => { const b = Buffer.alloc(size, 0x5a); Buffer.from(bytes).copy(b, 0); return b; };
+/** A PARAM.SFO with these string values. */
+function sfo(values) {
+  const keys = Object.keys(values), keyTab = Buffer.from(keys.map((k) => k + '\0').join(''), 'latin1');
+  const datas = keys.map((k) => Buffer.from(values[k] + '\0', 'utf8'));
+  const head = 20, idx = keys.length * 16, keyAt = head + idx, dataAt = keyAt + keyTab.length + ((4 - (keyTab.length % 4)) % 4);
+  const out = Buffer.alloc(dataAt + datas.reduce((n, d) => n + d.length, 0));
+  out.writeUInt32BE(0x00505346, 0); out.writeUInt32LE(0x101, 4); out.writeUInt32LE(keyAt, 8); out.writeUInt32LE(dataAt, 12); out.writeUInt32LE(keys.length, 16);
+  let ko = 0, dof = 0;
+  keys.forEach((k, i) => { const e = head + i * 16; out.writeUInt16LE(ko, e); out.writeUInt16LE(0x0204, e + 2); out.writeUInt32LE(datas[i].length, e + 4); out.writeUInt32LE(datas[i].length, e + 8); out.writeUInt32LE(dof, e + 12); ko += k.length + 1; datas[i].copy(out, dataAt + dof); dof += datas[i].length; });
+  keyTab.copy(out, keyAt);
+  return out;
+}
+/** A one-file .zip holding name (stored, no compression). */
+function zip1(name, data) {
+  const n = Buffer.from(name), local = Buffer.alloc(30), cd = Buffer.alloc(46), end = Buffer.alloc(22);
+  local.writeUInt32LE(0x04034b50, 0); local.writeUInt32LE(data.length, 18); local.writeUInt32LE(data.length, 22); local.writeUInt16LE(n.length, 26);
+  cd.writeUInt32LE(0x02014b50, 0); cd.writeUInt32LE(data.length, 20); cd.writeUInt32LE(data.length, 24); cd.writeUInt16LE(n.length, 28);
+  const cdAt = 30 + n.length + data.length;
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(1, 8); end.writeUInt16LE(1, 10); end.writeUInt32LE(46 + n.length, 12); end.writeUInt32LE(cdAt, 16);
+  return Buffer.concat([local, n, data, cd, n, end]);
+}
+
+function buildRoms() {
+  const R = 'roms/';
+  const rnd = (n) => bin([0x00, 0x01, 0x02], n);
+  w(R + 'SNES/Super Mario World (USA).sfc', rnd(8192));
+  w(R + 'SNES/Super Mario World (Europe).sfc', rnd(8192));
+  w(R + 'SNES/Legend of Zelda, The - A Link to the Past (USA).sfc', rnd(8192));
+  w(R + 'GBA/Metroid Fusion (USA).gba', rnd(8192));
+  const md = Buffer.alloc(0x400, 0); md.write('SEGA GENESIS    ', 0x100, 'latin1');
+  w(R + 'Genesis/Sonic The Hedgehog (USA, Europe).md', md);
+  w(R + 'Genesis/README.md', '# Notes\nThese are my Genesis games.\n');
+  w(R + 'docs/notes.md', 'Just text, not a game.');
+  // PlayStation: three discs of one game, each a .cue and a raw .bin
+  for (const d of [1, 2, 3]) {
+    const b = `Final Fantasy VII (USA) (Disc ${d}).bin`;
+    w(R + `PS1/${b}`, rawTrack(isoSectors('PLAYSTATION', 'BOOT = cdrom:\\SCUS_941.63;1\r\n'), 2));
+    w(R + `PS1/Final Fantasy VII (USA) (Disc ${d}).cue`, `FILE "${b}" BINARY\r\n  TRACK 01 MODE2/2352\r\n    INDEX 01 00:00:00\r\n`);
+  }
+  // a folder that doesn't say which console: the discs tell
+  w(R + 'mixed/Crash Bandicoot (USA).bin', rawTrack(isoSectors('PLAYSTATION', 'BOOT = cdrom:\\SCUS_949.00;1\r\n'), 2));
+  w(R + 'mixed/Crash Bandicoot (USA).cue', 'FILE "Crash Bandicoot (USA).bin" BINARY\n TRACK 01 MODE2/2352\n  INDEX 01 00:00:00\n TRACK 02 AUDIO\n  INDEX 01 10:00:00\n');
+  const sat = isoSectors('SEGA', null); sat[0].write('SEGA SEGASATURN ', 0, 'latin1');
+  w(R + 'mixed/Panzer Dragoon (Europe).bin', rawTrack(sat, 1));
+  w(R + 'mixed/Panzer Dragoon (Europe).cue', 'FILE "Panzer Dragoon (Europe).bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n');
+  const scd = isoSectors('SEGA', null); scd[0].write('SEGADISCSYSTEM  ', 0, 'latin1');
+  w(R + 'mixed/Shining Force CD (USA).iso', Buffer.concat(scd));
+  w(R + 'mixed/Gran Turismo 4 (USA).iso', Buffer.concat(isoSectors('PLAYSTATION', 'BOOT2 = cdrom0:\\SCUS_973.28;1\r\nVER = 1.00\r\n')));
+  w(R + 'mixed/Patapon (USA).iso', Buffer.concat(isoSectors('PSP GAME', null)));
+  const gc = Buffer.alloc(0x9000); gc.writeUInt32BE(0xc2339f3d, 0x1c); w(R + 'mixed/Wind Waker (USA).iso', gc);
+  const wii = Buffer.alloc(0x9000); wii.writeUInt32BE(0x5d1c9ea3, 0x18); w(R + 'mixed/Mario Kart Wii (USA).iso', wii);
+  const xb = Buffer.alloc(0x10100); xb.write('MICROSOFT*XBOX*MEDIA', 0x10000, 'latin1'); w(R + 'mixed/Halo (USA).iso', xb);
+  const rvz = Buffer.alloc(0x100); rvz.write('RVZ\x01', 0, 'latin1'); rvz.writeUInt32BE(2, 0x48); w(R + 'mixed/Xenoblade (Europe).rvz', rvz);
+  const pbpSfo = sfo({ CATEGORY: 'ME', TITLE: 'Spyro' }); const pbp = Buffer.alloc(0x28 + pbpSfo.length);
+  pbp.writeUInt32BE(0x00504250, 0); pbp.writeUInt32LE(0x28, 8); pbp.writeUInt32LE(0x28 + pbpSfo.length, 12); pbpSfo.copy(pbp, 0x28);
+  w(R + 'mixed/Spyro the Dragon (USA).pbp', pbp);
+  const wad = Buffer.alloc(64); wad.writeUInt32BE(0x20, 0); wad.write('Is', 4, 'latin1'); w(R + 'mixed/Mega Man 9 (USA).wad', wad);
+  w(R + 'mixed/DOOM.WAD', bin(Buffer.from('IWAD'), 64));
+  w(R + 'mixed/Tetris (World).zip', zip1('Tetris (World).gb', rnd(4096)));
+  w(R + 'mixed/random.bin', rnd(512));
+  // Dreamcast: a .gdi and its tracks
+  w(R + 'Dreamcast/Shenmue/Shenmue (USA).gdi', '3\n1 0 4 2352 track01.bin 0\n2 600 0 2352 track02.raw 0\n3 45000 4 2352 "track03.bin" 0\n');
+  w(R + 'Dreamcast/Shenmue/track01.bin', rnd(2352)); w(R + 'Dreamcast/Shenmue/track02.raw', rnd(2352)); w(R + 'Dreamcast/Shenmue/track03.bin', rnd(2352));
+  // a .m3u that lists two .chd discs: one game
+  w(R + 'PlayStation/Metal Gear Solid (USA).m3u', '#EXTM3U\nMetal Gear Solid (USA) (Disc 1).chd\nMetal Gear Solid (USA) (Disc 2).chd\n');
+  w(R + 'PlayStation/Metal Gear Solid (USA) (Disc 1).chd', 'MComprHD'); w(R + 'PlayStation/Metal Gear Solid (USA) (Disc 2).chd', 'MComprHD');
+  // a disc image in a folder that doesn't say, which Rack can't read: it waits for you to pick the system
+  w(R + 'CD Images/Nights into Dreams (USA).chd', 'MComprHD');
+  // a PlayStation 3 disc kept as a folder
+  w(R + 'PS3 Games/BLUS30443/PS3_GAME/PARAM.SFO', sfo({ TITLE: "Demon's Souls", TITLE_ID: 'BLUS30443' }));
+  w(R + 'PS3 Games/BLUS30443/PS3_GAME/USRDIR/EBOOT.BIN', rnd(64));
+  // a folder Rack never looks in
+  w(R + 'SNES/bios/bios.sfc', rnd(1024));
+  return path.join(T, R);
+}
+
+test('roms: names the way No-Intro and Redump write them', () => {
+  const { romName } = req('roms');
+  assert.deepStrictEqual(romName('Legend of Zelda, The - A Link to the Past (USA) (Rev 1) [!]'), { title: 'The Legend of Zelda: A Link to the Past', tags: ['USA', 'Rev 1'], disc: null });
+  assert.deepStrictEqual(romName('Final Fantasy VII (USA) (Disc 2)'), { title: 'Final Fantasy VII', tags: ['USA'], disc: 2 });
+  assert.strictEqual(romName('super_mario_world').title, 'super mario world');
+  assert.strictEqual(romName('Sonic & Knuckles (World)').title, 'Sonic & Knuckles');
+  assert.strictEqual(romName('Pokemon - Emerald Version (USA, Europe)').title, 'Pokemon: Emerald Version');
+  assert.strictEqual(romName('Metal Gear Solid (USA) (CD 1)').disc, 1);
+});
+
+test('roms: each console recognised from file types, headers and folder names', async () => {
+  const { scanRoms } = req('roms');
+  const root = buildRoms();
+  const r = await scanRoms(root);
+  const by = Object.fromEntries(r.games.map((g) => [g.name, g]));
+  const sys = (n) => (by[n] || {}).system;
+  // file types only one console uses
+  assert.strictEqual(sys('The Legend of Zelda: A Link to the Past'), 'snes');
+  assert.strictEqual(sys('Metroid Fusion'), 'gba');
+  // the same title twice: the regions tell them apart
+  assert.strictEqual(sys('Super Mario World (USA)'), 'snes');
+  assert.strictEqual(sys('Super Mario World (Europe)'), 'snes');
+  assert.ok(!by['Super Mario World'], 'not two games with the same name');
+  // a cartridge's header; a Markdown file is text, not a game
+  assert.strictEqual(sys('Sonic The Hedgehog'), 'genesis');
+  assert.ok(!r.games.some((g) => /README|notes/i.test(g.rom)), 'text files are not games: ' + r.games.filter((g) => /README|notes/i.test(g.rom)).map((g) => g.system + ' ' + g.rom).join(', '));
+  // three discs, one game, starting at disc 1, with every .cue and .bin
+  const ff = by['Final Fantasy VII'];
+  assert.strictEqual(ff.system, 'psx');
+  assert.ok(/Disc 1\)\.cue$/.test(ff.rom));
+  assert.strictEqual(ff.discs.length, 3);
+  assert.strictEqual(ff.files.length, 6);
+  // discs in a folder that doesn't say: their headers do
+  assert.strictEqual(sys('Crash Bandicoot'), 'psx');
+  assert.strictEqual(sys('Panzer Dragoon'), 'saturn');
+  assert.strictEqual(sys('Shining Force CD'), 'segacd');
+  assert.strictEqual(sys('Gran Turismo 4'), 'ps2');
+  assert.strictEqual(sys('Patapon'), 'psp');
+  assert.strictEqual(sys('Wind Waker'), 'gc');
+  assert.strictEqual(sys('Mario Kart Wii'), 'wii');
+  assert.strictEqual(sys('Halo'), 'xbox');
+  assert.strictEqual(sys('Xenoblade'), 'wii');
+  assert.strictEqual(sys('Spyro the Dragon'), 'psx', 'a PS1 game packed for the PSP');
+  assert.strictEqual(sys('Mega Man 9'), 'wii', 'a WiiWare .wad');
+  assert.ok(!r.games.some((g) => /DOOM/i.test(g.rom)), "Doom's WAD file is not a Wii game");
+  assert.strictEqual(sys('Tetris'), 'gb', 'the file inside a .zip');
+  // a .gdi and its tracks; a .m3u and its discs
+  assert.strictEqual(sys('Shenmue'), 'dreamcast');
+  assert.strictEqual(by.Shenmue.files.length, 4);
+  assert.strictEqual(sys('Metal Gear Solid'), 'psx');
+  assert.ok(/\.m3u$/.test(by['Metal Gear Solid'].rom));
+  assert.strictEqual(by['Metal Gear Solid'].files.length, 3);
+  // a PS3 disc folder, named by its PARAM.SFO
+  assert.strictEqual(sys("Demon's Souls"), 'ps3');
+  assert.ok(/EBOOT\.BIN$/.test(by["Demon's Souls"].rom));
+  // nothing from bios folders, track files or unreadable leftovers
+  assert.ok(!r.games.some((g) => /bios|track0|random/i.test(g.rom)));
+  // what Rack couldn't place: the .chd in a folder whose name doesn't say
+  assert.deepStrictEqual(r.unknown.map((u) => path.basename(u.dir)), ['CD Images']);
+  assert.strictEqual(r.games.length, 21, r.games.map((g) => g.system + ':' + g.name).join(' | '));
+  // you choose the system for that folder, and it counts
+  const again = await scanRoms(root, { assign: { [path.join(root, 'CD Images')]: 'saturn' } });
+  assert.strictEqual(again.games.find((g) => /Nights/.test(g.name)).system, 'saturn');
+  assert.deepStrictEqual(again.unknown, []);
+  // one system's folder picked on its own
+  const snes = await scanRoms(path.join(root, 'SNES'));
+  assert.deepStrictEqual(snes.games.map((g) => g.system), ['snes', 'snes', 'snes']);
+});
+
+test('emulators: found where people keep them, and the right one picked for each console', async () => {
+  const E = req('emulators');
+  const D = 'emu-drive/';
+  w(D + 'Emulation/emulators/RetroArch-Win64/retroarch.exe'); w(D + 'Emulation/emulators/RetroArch-Win64/cores/snes9x_libretro.dll');
+  w(D + 'Emulation/emulators/RetroArch-Win64/cores/mgba_libretro.dll'); w(D + 'Emulation/emulators/RetroArch-Win64/cores/swanstation_libretro.dll');
+  w(D + 'Emulation/emulators/RetroArch-Win64/cores/readme.txt');
+  w(D + 'Emulation/emulators/duckstation/duckstation-qt-x64-ReleaseLTCG.exe');
+  w(D + 'Emulation/roms/snes/Super Mario World (USA).sfc');
+  w(D + 'Program Files/PCSX2/pcsx2-qtx64-avx2.exe'); w(D + 'Program Files/PCSX2/updater.exe');
+  w(D + 'Program Files/Microsoft Office/WINWORD.EXE');
+  w(D + 'Users/me/Downloads/dolphin-2512-x64/Dolphin-x64/Dolphin.exe');
+  w(D + 'Users/me/Downloads/holiday photos/Dolphin.exe'); // a folder whose name says nothing: not looked in
+  const drive = path.join(T, D);
+  const places = E.windowsPlaces({
+    env: { USERPROFILE: path.join(drive, 'Users/me'), ProgramFiles: path.join(drive, 'Program Files') },
+    romFolders: [path.join(drive, 'Emulation/roms')],
+  });
+  const found = await E.findEmulators({ places, programs: [path.join(drive, 'Program Files/PCSX2/pcsx2-qtx64-avx2.exe')] });
+  const ids = found.map((f) => f.id).sort();
+  assert.deepStrictEqual(ids, ['dolphin', 'duckstation', 'pcsx2', 'retroarch']);
+  assert.deepStrictEqual(found.find((f) => f.id === 'retroarch').cores.sort(), ['mgba', 'snes9x', 'swanstation']);
+  // the best one for each console: a dedicated emulator over RetroArch where one is better, RetroArch's core otherwise
+  assert.strictEqual(E.pick('psx', found).id, 'duckstation');
+  assert.deepStrictEqual([E.pick('snes', found).id, E.pick('snes', found).core], ['retroarch', 'snes9x']);
+  assert.strictEqual(E.pick('gba', found).core, 'mgba');
+  assert.strictEqual(E.pick('ps2', found).id, 'pcsx2');
+  assert.strictEqual(E.pick('wii', found).id, 'dolphin');
+  assert.strictEqual(E.pick('n64', found), null, 'no core for it, no N64 emulator');
+  assert.strictEqual(E.pick('switch', found), null);
+  // your choice wins, even a program Rack doesn't know
+  const ra = found.find((f) => f.id === 'retroarch').exe;
+  assert.strictEqual(E.pick('psx', found, { id: 'retroarch', exe: ra, core: 'swanstation' }).core, 'swanstation');
+  const own = E.pick('psx', found, { exe: 'C:\\Tools\\epsxe\\ePSXe.exe', args: '-nogui -loadbin "{rom}"' });
+  assert.deepStrictEqual([own.id, own.name, own.args], ['custom', 'ePSXe', '-nogui -loadbin "{rom}"']);
+  // the choices Settings offers for a console
+  assert.deepStrictEqual(E.options('psx', found).map((o) => E.label(o)), ['RetroArch · SwanStation', 'DuckStation']);
+  // the command line
+  const snes = E.command(E.pick('snes', found), 'D:\\roms\\snes\\Super Mario World (USA).sfc');
+  assert.deepStrictEqual(snes.args, ['-f', '-L', path.join(path.dirname(ra), 'cores', 'snes9x_libretro.dll'), 'D:\\roms\\snes\\Super Mario World (USA).sfc']);
+  assert.strictEqual(snes.cwd, path.dirname(ra));
+  assert.deepStrictEqual(E.command({ exe: 'C:\\x\\emu.exe', args: '--fullscreen' }, 'C:\\g.iso').args, ['--fullscreen', 'C:\\g.iso'], 'the game goes last when the line has no {rom}');
+  // where to get one: official sites only, and none for Switch
+  assert.strictEqual(E.suggestFor('psx').site, 'https://www.duckstation.org/');
+  assert.strictEqual(E.suggestFor('switch'), null);
+  assert.ok(E.SITES.every((u) => /^https:\/\//.test(u)));
+});
+
+test('box art: the right picture for each ROM, and the list kept for a month', async () => {
+  const { BoxArt, choose } = req('boxart');
+  const names = ['Super Mario World (USA)', 'Super Mario World (Japan)', 'Super Mario World (Europe) (Rev 1)', 'Super Mario World (USA) (Beta)',
+    'Legend of Zelda, The - A Link to the Past (USA)', 'Final Fantasy VII (USA) (Disc 1)', 'Final Fantasy VII (USA) (Disc 2)', 'Sonic _ Knuckles (World)'];
+  assert.strictEqual(choose(names, 'Super Mario World (USA)'), 'Super Mario World (USA)');
+  assert.strictEqual(choose(names, 'super_mario_world'), 'Super Mario World (USA)', 'any name: USA first, never a beta');
+  assert.strictEqual(choose(names, 'smw', { title: 'Super Mario World', region: 'Europe' }), 'Super Mario World (Europe) (Rev 1)');
+  assert.strictEqual(choose(names, 'zelda3', { title: 'The Legend of Zelda: A Link to the Past' }), 'Legend of Zelda, The - A Link to the Past (USA)');
+  assert.strictEqual(choose(names, 'Final Fantasy VII (USA)'), 'Final Fantasy VII (USA) (Disc 1)');
+  assert.strictEqual(choose(names, 'Sonic & Knuckles (World)'), 'Sonic _ Knuckles (World)', 'libretro writes & as _');
+  assert.strictEqual(choose(names, 'Chrono Trigger (USA)'), null);
+
+  let calls = 0;
+  const fakeFetch = async (url) => {
+    calls++;
+    const json = (o) => ({ ok: true, status: 200, json: async () => o });
+    if (url.endsWith('/git/trees/master')) return json({ tree: [{ path: 'Named_Boxarts', type: 'tree', sha: 'abc' }, { path: 'README.md', type: 'blob' }] });
+    if (url.endsWith('/git/trees/abc')) return json({ tree: names.map((n) => ({ path: n + '.png', type: 'blob' })) });
+    return { ok: false, status: 404 };
+  };
+  const dir = path.join(T, 'boxart');
+  const art = new BoxArt({ fetch: fakeFetch, dir });
+  const urls = await art.urls({ system: 'snes', rom: 'D:\\roms\\snes\\super_mario_world.sfc', name: 'super mario world' });
+  assert.strictEqual(urls[0], 'https://raw.githubusercontent.com/libretro-thumbnails/Nintendo_-_Super_Nintendo_Entertainment_System/master/Named_Boxarts/Super%20Mario%20World%20(USA).png');
+  assert.ok(urls[1].startsWith('https://thumbnails.libretro.com/Nintendo%20-%20Super%20Nintendo%20Entertainment%20System/Named_Boxarts/'));
+  assert.strictEqual(calls, 2);
+  // the list is on disk now: another start doesn't fetch it again
+  const again = new BoxArt({ fetch: async () => { throw new Error('offline'); }, dir });
+  assert.strictEqual((await again.urls({ system: 'snes', rom: '/r/Super Mario World (Japan).sfc', name: 'Super Mario World' }))[0].includes('(Japan)'), true);
+  // no list at all (offline, first time): the file's own name is tried
+  const offline = new BoxArt({ fetch: async () => { throw new Error('offline'); }, dir: path.join(T, 'boxart-none') });
+  assert.ok((await offline.urls({ system: 'gba', rom: '/r/Metroid Fusion (USA).gba', name: 'Metroid Fusion' }))[0].endsWith('/Named_Boxarts/Metroid%20Fusion%20(USA).png'));
+  // Switch has no collection
+  assert.deepStrictEqual(await offline.urls({ system: 'switch', rom: '/r/game.nsp', name: 'game' }), []);
+});
+
+test('image size: read from the first bytes of PNG, JPEG, GIF and WebP', () => {
+  const { fromBuffer } = req('imagesize');
+  const png = Buffer.alloc(32); png.writeUInt32BE(0x89504e47, 0); png.writeUInt32BE(0x0d0a1a0a, 4); png.writeUInt32BE(13, 8); png.write('IHDR', 12, 'latin1'); png.writeUInt32BE(640, 16); png.writeUInt32BE(448, 20);
+  assert.deepStrictEqual(fromBuffer(png), { width: 640, height: 448 });
+  const app0 = Buffer.from([0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]);
+  const sof = Buffer.from([0xff, 0xc0, 0x00, 0x11, 0x08, 0x03, 0x84, 0x02, 0x58, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
+  assert.deepStrictEqual(fromBuffer(Buffer.concat([Buffer.from([0xff, 0xd8]), app0, sof, Buffer.alloc(16)])), { width: 600, height: 900 });
+  const gif = Buffer.alloc(32); gif.write('GIF89a', 0, 'latin1'); gif.writeUInt16LE(256, 6); gif.writeUInt16LE(224, 8);
+  assert.deepStrictEqual(fromBuffer(gif), { width: 256, height: 224 });
+  const webp = Buffer.alloc(32); webp.write('RIFF', 0, 'latin1'); webp.write('WEBPVP8X', 8, 'latin1'); webp.writeUIntLE(919, 24, 3); webp.writeUIntLE(1279, 27, 3);
+  assert.deepStrictEqual(fromBuffer(webp), { width: 920, height: 1280 });
+  assert.strictEqual(fromBuffer(Buffer.from('not a picture, just some text here')), null);
+});
+
 test('window: opens where a screen can show it', () => {
   const { placeOnScreen } = req('window');
   const one = [{ workArea: { x: 0, y: 0, width: 1920, height: 1040 } }];
@@ -526,6 +816,10 @@ test('winapi: running programs and starting one (Windows only)', async () => {
   assert.ok(winapi.running().some((p) => p === exe.toLowerCase()), 'started program is seen running');
   assert.strictEqual(fs.readFileSync(path.join(dir, 'args.txt'), 'utf8').trim(), '--level "two words"');
   assert.strictEqual(await winapi.open(path.join(T, 'nope.exe')), false);
+  // this PC's own drives, for finding emulators: the system drive at least
+  const drives = await winapi.fixedDrives();
+  assert.ok(drives.includes(`${(process.env.SystemDrive || 'C:').toUpperCase()}\\`), drives.join(' '));
+  assert.ok(drives.every((d) => /^[A-Z]:\\$/.test(d)));
 });
 
 test('winapi: PowerShell fallback when the helper can’t load (Windows only)', async () => {
@@ -541,6 +835,7 @@ test('winapi: PowerShell fallback when the helper can’t load (Windows only)', 
     const dir = path.join(T, 'Sleeper Two');
     const exe = put('Sleeper Two/sleeper.exe', 'sleeper');
     assert.ok(await w.open(exe, ['--level', 'two words'], dir), 'started through PowerShell');
+    assert.ok((await w.fixedDrives()).length >= 1, 'drives through PowerShell');
     let seen = false;
     for (let i = 0; i < 20 && !seen; i++) { await new Promise((r) => setTimeout(r, 1000)); seen = w.running().some((p) => p === exe.toLowerCase()); }
     assert.ok(seen, 'started program is seen running');
@@ -573,7 +868,7 @@ test('stores: reading this PC’s real records does not fail (Windows only)', as
       console.log(`ok   ${name}${typeof note === 'string' ? `  (${note})` : ''}`);
     } catch (e) {
       failed++;
-      console.log(`FAIL ${name}\n     ${String(e && e.stack || e).split('\n').slice(0, 4).join('\n     ')}`);
+      console.log(`FAIL ${name}\n     ${String(e && e.stack || e).split('\n').slice(0, process.env.LONG ? 40 : 4).join('\n     ')}`);
     }
   }
   try { fs.rmSync(T, { recursive: true, force: true }); } catch { /* a test program may still be running */ }

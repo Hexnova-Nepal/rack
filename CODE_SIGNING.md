@@ -28,3 +28,4 @@ Rack doesn't collect data and doesn't send your library anywhere. It contacts th
 - the Steam Web API, only if you add a key
 - Google Images, only when you open the cover picker
 - GitHub, to check for Rack updates, and to download Ludusavi when you choose to
+- the libretro thumbnail collection (on GitHub and thumbnails.libretro.com), for the box art of ROM games. Rack asks for each console's list of names once a month, then downloads the pictures of your games

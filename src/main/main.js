@@ -19,6 +19,11 @@ const { Updates } = require('./updates');
 const { placeOnScreen } = require('./window');
 const { Thumbs } = require('./thumbs');
 const { FolderWatch, isDrive } = require('./watch');
+const roms = require('./roms');
+const emus = require('./emulators');
+const systems = require('./systems');
+const { BoxArt } = require('./boxart');
+const imagesize = require('./imagesize');
 
 const APP_ID = 'app.rack.launcher';
 const PORTABLE = !!process.env.PORTABLE_EXECUTABLE_DIR;
@@ -30,11 +35,12 @@ protocol.registerSchemesAsPrivileged([{ scheme: 'rack', privileges: { standard: 
 if (!app.requestSingleInstanceLock()) { app.quit(); return; }
 if (process.platform === 'win32') app.setAppUserModelId(APP_ID);
 
-let win = null, tray = null, store, covers, thumbs, tracker, updates, ludusavi, steamRootPath = null;
+let win = null, tray = null, store, covers, thumbs, tracker, updates, ludusavi, boxart, steamRootPath = null;
 let quitting = false, closedForPlay = false, pendingView = null;
 let storeScan = {};                // source -> games, from the last full store scan
 const folderResults = new Map();   // folder id -> candidates
-const romResults = new Map();      // rom folder id -> games
+const romResults = new Map();      // rom folder id -> the last scan of it
+const romPending = new Set();      // ROM folders of your own emulator, saved and waiting for Add on the Scan screen
 const scanSignals = new Map();     // folder id -> { stopped }
 const uninstalling = new Map();    // game id -> { timer, since }
 let pickerOpen = null;
@@ -59,13 +65,15 @@ function snapshot() {
   return {
     games: d.games.map((g) => ({ ...g, total: totalMinutes(g), sessions: (g.sessions || []).slice(-120) })),
     // marks are Rack's own bookkeeping and can be long; drive and live tell the Scan screen how a watched folder is checked
-    collections: d.collections, folders: d.folders.map(({ marks, ...f }) => ({ ...f, drive: isDrive(f.path), live: !!folderWatch && folderWatch.watching(f.id) })), romFolders: d.romFolders, settings: d.settings,
+    collections: d.collections, folders: d.folders.map(({ marks, ...f }) => ({ ...f, drive: isDrive(f.path), live: !!folderWatch && folderWatch.watching(f.id) })),
+    romFolders: d.romFolders.map(({ marks, ...r }) => ({ ...r, live: !!folderWatch && folderWatch.watching(r.id), pending: romPending.has(r.id) })), settings: d.settings,
+    systems: systemsInfo(), emulators: { at: d.emulators.at, searching: !!emuSearch, found: emuList().map((e) => ({ id: e.id, name: (emus.emulator(e.id) || {}).name || e.id, exe: e.exe, cores: (e.cores || []).length })) },
     running: tracker ? tracker.running().map((id) => ({ id, start: tracker.startedAt(id) })) : [],
     launching: tracker ? tracker.launching() : [], uninstalling: [...uninstalling.keys()],
     found: d.found, update: updates ? updates.state : null,
     ludusavi: { ready: !!(ludusavi && ludusavi.exe()), path: ludusavi && ludusavi.exe(), busy: [...ludusaviBusy] },
     saveBackupDir: saveDir(),
-    app: { version: app.getVersion(), portable: PORTABLE, dataDir: app.getPath('userData'), windows: process.platform === 'win32', packaged: app.isPackaged, native: winapi.available(), nativeError: winapi.available() ? null : winapi.loadError, quickKeyOk },
+    app: { version: app.getVersion(), portable: PORTABLE, dataDir: app.getPath('userData'), windows: process.platform === 'win32', packaged: app.isPackaged, native: winapi.available(), nativeError: winapi.available() ? null : winapi.loadError, quickKeyOk, autoStart: loginItemDefault() },
   };
 }
 
@@ -155,10 +163,19 @@ async function runQueue() {
     const g = store.game(id);
     if (!g) continue;
     try {
-      if (what === 'cover' && !g.cover) {
+      if (what === 'cover' && !g.cover && g.source === 'emulator') {
+        // a ROM: its console's box art from libretro, else SteamGridDB by name. Never the Steam
+        // store's search: "Doom" there is a different game from Doom on the Super Nintendo
+        let file = g.system ? await boxart.fetchCover(g, covers) : null;
+        if (!file && store.data.settings.sgdbKey) {
+          try { const list = await covers.matches(g, store.data.settings.sgdbKey); if (list.length) file = await covers.download(list[0].url, g.id); } catch (e) { if (/API key/.test(e.message)) throw e; }
+        }
+        if (file && store.game(g.id) && !g.cover) { setCover(g, file); changed(); }
+        else if (file) covers.remove(file);
+      } else if (what === 'cover' && !g.cover) {
         const r = await covers.auto(g, { key: store.data.settings.sgdbKey, steamRoot: steamRootPath, steamCachedCover: scan.steamCachedCover });
         if (r && r.file) {
-          g.cover = r.file;
+          setCover(g, r.file);
           if (r.steamAppId && !g.steamAppId) { g.steamAppId = r.steamAppId; enqueue(g.id, 'details'); }
           changed();
         }
@@ -180,6 +197,27 @@ async function runQueue() {
   }
   queueBusy = false;
 }
+/** Puts a new cover on a game, removes the old one, and notes its shape: box art can be wide. */
+function setCover(g, file) {
+  if (g.cover && g.cover !== file) covers.remove(g.cover);
+  g.cover = file || null;
+  g.coverRatio = coverRatio(file);
+}
+function coverRatio(file) {
+  const d = file && imagesize.ofFile(path.join(store.coverDir, path.basename(file)));
+  return d && d.width > 0 && d.height > 0 ? Math.round((d.width / d.height) * 1000) / 1000 : null;
+}
+/** Covers from before 1.4 have no shape noted: read it from each file's first bytes, a few at a time. */
+async function fillRatios() {
+  let n = 0;
+  for (const g of store.data.games) {
+    if (!g.cover || g.coverRatio !== undefined) continue;
+    g.coverRatio = coverRatio(g.cover);
+    if (++n % 40 === 0) await new Promise((r) => setTimeout(r, 30));
+  }
+  if (n) changed();
+}
+
 function fillMissingArt() {
   for (const g of store.data.games) {
     if (!g.cover) enqueue(g.id, 'cover');
@@ -217,6 +255,7 @@ function removeGame(id, { ignore = true } = {}) {
   if (ignore) store.ignore(g);
   covers.remove(g.cover);
   covers.remove(g.hero, store.heroDir);
+  try { fs.unlinkSync(m3uFile(g)); } catch { /* none written */ }
   store.data.games = store.data.games.filter((x) => x.id !== id);
   if (store.data.settings.featuredId === id) store.data.settings.featuredId = null;
   changed();
@@ -349,13 +388,16 @@ const addedText = (names) => (names.length === 1 ? `Added ${names[0]}` : `Added 
 let folderWatch = null;
 function syncFolderWatch() {
   if (!folderWatch) {
+    const isRom = (id) => store.data.romFolders.some((r) => r.id === id);
     folderWatch = new FolderWatch({
-      onQuiet: (id) => watchedCheck(id),
+      onQuiet: (id) => (isRom(id) ? romWatchedCheck(id) : watchedCheck(id)),
       known: (id) => { const f = store.data.folders.find((x) => x.id === id); const root = f ? f.path.toLowerCase() : null; return root ? store.data.games.map((g) => (g.installDir || '').toLowerCase()).filter((d) => d.startsWith(root) && d.length > root.length) : []; },
       canCheck: () => !finding && !(tracker && tracker.running().length),
+      // emulators often keep saves and screenshots next to the ROMs: those aren't new games
+      relevant: (id, file) => !isRom(id) || romRelevant(file),
     });
   }
-  folderWatch.set(store.data.folders.filter((f) => f.watch && exists(f.path)));
+  folderWatch.set([...store.data.folders, ...store.data.romFolders].filter((f) => f.watch && exists(f.path)));
 }
 async function watchedCheck(id) {
   const f = store.data.folders.find((x) => x.id === id);
@@ -399,6 +441,10 @@ async function findNew({ folders = true } = {}) {
         if (!marksChanged(f.marks, folderMarks(f.path, folderResults.get(f.id)))) continue;
         addedNames.push(...await checkFolder(f));
       }
+      for (const rf of store.data.romFolders) {
+        if (!rf.watch || (folderWatch && folderWatch.busy(rf.id))) continue;
+        try { addedNames.push(...await romCheck(rf)); } catch (e) { console.error('ROM folder', e); }
+      }
     }
     checkMissing();
     changed();
@@ -427,19 +473,235 @@ function watchStores() {
   }
 }
 
+/* ---------- ROMs and emulators ---------- */
+
+const sysName = (id) => (systems.system(id) || {}).name || 'this console';
+/** A choice as the Settings menus write it: "id|exe|core". */
+const optKey = (o) => (o ? [o.id, o.exe, o.core || ''].join('|') : '');
+
+// the emulators on this PC, from the last search; checked to still be there once a minute
+let emuCache = { at: 0, list: [] };
+function emuList() {
+  const list = store.data.emulators.list || [];
+  if (Date.now() - emuCache.at > 60000 || emuCache.src !== list) emuCache = { at: Date.now(), src: list, list: list.filter((e) => exists(e.exe)) };
+  return emuCache.list;
+}
+
+let emuSearch = null;
+/** Looks for emulators on this PC again. Resolves to the list; one search at a time. */
+function searchEmulators() {
+  if (emuSearch) return emuSearch;
+  emuSearch = (async () => {
+    const [drives, entries] = await Promise.all([winapi.fixedDrives().catch(() => []), uninstaller.windowsEntries().catch(() => [])]);
+    const programs = [], installed = [];
+    for (const e of entries) {
+      if (e.icon && /\.exe$/i.test(e.icon) && emus.identify(e.icon)) programs.push(e.icon);
+      if (e.location && emus.EMULATORS.some((x) => x.dirs.some((d) => d.length >= 4 && e.name.toLowerCase().includes(d)))) installed.push(e.location);
+    }
+    const places = emus.windowsPlaces({ drives, installed, romFolders: store.data.romFolders.map((r) => r.path), steamLibraries: steamLibraries() });
+    const list = await emus.findEmulators({ places, programs });
+    // a program you chose by hand stays in the list even when it is somewhere Rack doesn't look
+    for (const c of [...Object.values(store.data.settings.emulators || {}), ...store.data.games.map((g) => g.emu).filter(Boolean)]) {
+      const id = c && c.exe && emus.identify(c.exe);
+      if (id && !list.some((x) => x.exe.toLowerCase() === c.exe.toLowerCase()) && exists(c.exe)) list.push({ id: id.id, exe: c.exe, ...(id.id === 'retroarch' ? { cores: await emus.coresOf(c.exe) } : {}) });
+    }
+    store.data.emulators = { at: Date.now(), list };
+    emuCache.at = 0;
+    store.save();
+    return list;
+  })().finally(() => { emuSearch = null; push(); });
+  push();
+  return emuSearch;
+}
+/** The list, searching first when there has never been a search or the last is over a week old. */
+async function emulatorsNow() {
+  const e = store.data.emulators;
+  if (!e.at || Date.now() - e.at > 7 * 864e5) await searchEmulators();
+  return emuList();
+}
+/** Emulators kept next to a ROM folder (D:\Emulation\roms and D:\Emulation\emulators), added to the list. */
+async function emulatorsNear(dir) {
+  const list = await emus.findEmulators({ places: emus.windowsPlaces({ env: {}, romFolders: [dir] }) });
+  const have = store.data.emulators.list || [];
+  const fresh = list.filter((x) => !have.some((y) => low(y.exe) === low(x.exe)));
+  if (fresh.length) { store.data.emulators = { ...store.data.emulators, list: [...have, ...fresh] }; emuCache.at = 0; store.save(); }
+}
+
+/** Steam's library folders, where Steam's RetroArch lives. */
+function steamLibraries() {
+  const out = [];
+  if (!steamRootPath) return out;
+  out.push(steamRootPath);
+  try {
+    const lf = fs.readFileSync(path.join(steamRootPath, 'steamapps', 'libraryfolders.vdf'), 'utf8');
+    for (const m of lf.matchAll(/"path"\s+"([^"]+)"/g)) out.push(m[1].replace(/\\\\/g, '\\'));
+  } catch { /* no libraries file */ }
+  return out;
+}
+
+/** What a console's games open with: { id, name, exe, core?, args, m3u } or null. */
+function emulatorFor(sysId, choice = null) {
+  const list = emuList();
+  const mine = choice || store.data.settings.emulators[sysId] || null;
+  // a program you chose that has since moved or gone: Rack picks one instead of failing
+  return emus.pick(sysId, list, mine && mine.exe && exists(mine.exe) ? mine : null);
+}
+
+/** For the Settings panel and the Add ROMs screen: how each console's games open, and the other ways they could. */
+function sysInfo(id, count = 0) {
+  const s = systems.system(id);
+  if (!s) return null;
+  const list = emuList(), choice = store.data.settings.emulators[id] || null;
+  const p = emulatorFor(id);
+  return {
+    id, short: s.short, name: s.name, games: count,
+    using: p ? emus.label(p) : null, usingKey: optKey(p), chosen: !!(choice && choice.exe && exists(choice.exe)),
+    options: emus.options(id, list).map((o) => ({ key: optKey(o), label: emus.label(o), exe: o.exe }))
+      .concat(choice && choice.exe && !emus.identify(choice.exe) ? [{ key: optKey({ id: 'custom', exe: choice.exe }), label: path.basename(choice.exe, path.extname(choice.exe)), exe: choice.exe }] : []),
+    // RetroArch is here but has no core for this console: getting a core beats getting RetroArch again
+    coreHint: !p && !!emus.CORES[id] && list.some((e) => e.id === 'retroarch'),
+    suggest: p ? null : emus.suggestFor(id), needs: emus.needsNote(id, p), needsWhat: s.needs || '', art: !!s.art,
+  };
+}
+function systemsInfo() {
+  const counts = {};
+  for (const g of store.data.games) if (g.source === 'emulator' && g.system) counts[g.system] = (counts[g.system] || 0) + 1;
+  return Object.keys(counts).sort((a, b) => sysName(a).localeCompare(sysName(b))).map((id) => sysInfo(id, counts[id])).filter(Boolean);
+}
+
+/** Where Rack keeps the playlist of a game of several discs. */
+const m3uFile = (g) => path.join(app.getPath('userData'), 'm3u', `${g.id}.m3u`);
+
+/** How to start a ROM game: { file, args: [...], cwd, emulator }. */
+function romLaunch(g) {
+  const rf = store.data.romFolders.find((r) => r.id === g.romFolderId);
+  if (!g.emu && rf && rf.kind === 'custom') {
+    if (!rf.emulator) throw new Error('This ROM folder has no emulator set. Pick one in Scan for games.');
+    const p = launcher.plan(g, rf);
+    return { file: p.file, args: p.args, cwd: p.cwd, emulator: { name: path.basename(rf.emulator, path.extname(rf.emulator)) } };
+  }
+  if (g.emu && g.emu.exe && !exists(g.emu.exe)) throw new Error(`${g.name} is set to open with ${g.emu.exe}, which isn’t there any more. Choose another emulator on its page.`);
+  const p = emulatorFor(g.system, g.emu || null);
+  if (!p) throw new Error(g.system ? `No emulator for ${sysName(g.system)} games yet. Choose one in Settings, under Emulators.` : 'Choose the emulator for this game on its page.');
+  let rom = g.rom;
+  // several discs: one playlist, so the emulator can change discs when the game asks
+  if ((g.discs || []).length > 1 && p.m3u && !/\.m3u$/i.test(rom)) {
+    const f = m3uFile(g);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, g.discs.join('\r\n') + '\r\n');
+    rom = f;
+  }
+  return { ...emus.command(p, rom), emulator: p };
+}
+
+/* ---------- ROM folders: scanned, added, and watched for new games ---------- */
+
+/** A game from a ROM scan, as the library keeps it. */
+function romGame(rf, x) {
+  return {
+    source: 'emulator', sourceId: x.rom, name: x.name, rom: x.rom, romFolderId: rf.id,
+    platform: (systems.system(x.system) || {}).short || '', system: x.system, region: x.region || '',
+    discs: (x.discs || []).length > 1 ? x.discs : null,
+    romFiles: x.folder ? [x.folder] : (x.files || []).length > 1 ? x.files : null,
+  };
+}
+
+/** Change times of the folders where a new ROM would appear: the folder, its subfolders, and those that hold games. */
+function romMarks(rf, games) {
+  const dirs = new Set([rf.path, ...Object.keys(rf.marks || {})]);
+  try { for (const e of fs.readdirSync(rf.path, { withFileTypes: true })) if (e.isDirectory() && !e.name.startsWith('$')) dirs.add(path.join(rf.path, e.name)); } catch { /* unreachable */ }
+  for (const x of games || []) dirs.add(path.dirname(x.folder || x.rom));
+  const marks = {};
+  for (const d of [...dirs].slice(0, 800)) { try { marks[d] = fs.statSync(d).mtimeMs; } catch { /* gone */ } }
+  return marks;
+}
+
+/** Scans a ROM folder and keeps what it found. A folder of your own emulator uses the older scan. */
+async function scanRomFolder(rf, { signal, onProgress } = {}) {
+  if (rf.kind === 'custom') {
+    const games = await scan.scanRoms(rf);
+    const r = { games, unknown: [], custom: true };
+    romResults.set(rf.id, r);
+    rf.count = games.length; rf.lastScan = Date.now();
+    return r;
+  }
+  const r = await roms.scanRoms(rf.path, { assign: rf.assign, signal, onProgress });
+  romResults.set(rf.id, r);
+  rf.lastScan = Date.now();
+  rf.counts = roms.countBySystem(r.games);
+  rf.count = r.games.length;
+  rf.unknown = r.unknown.length;
+  rf.marks = romMarks(rf, r.games);
+  return r;
+}
+
+/**
+ * Adds a scan's games, leaving out the consoles you unticked. explicit: you asked for this folder
+ * now, so games you removed from it before come back. Returns the names of the games added.
+ */
+async function addRomGames(rf, r, { explicit = false } = {}) {
+  const names = [];
+  const skip = new Set(rf.skip || []);
+  for (const x of r.games) {
+    if (r.custom) { const ng = await addFound(x, { explicit }); if (ng) names.push(ng.name); continue; }
+    if (skip.has(x.system)) continue;
+    const g = romGame(rf, x);
+    const have = store.data.games.find((y) => Store.keyOf(y) === Store.keyOf(g));
+    if (have) {
+      // a game already here: the scan knows its console, its other discs and files now
+      if (!have.system) { have.system = g.system; have.platform = g.platform; }
+      if (g.discs) have.discs = g.discs;
+      if (g.romFiles) have.romFiles = g.romFiles;
+      if (!have.region) have.region = g.region;
+      if (explicit && store.isIgnored(have)) store.unignore(have);
+      continue;
+    }
+    const ng = await addFound(g, { explicit });
+    if (ng) names.push(ng.name);
+  }
+  return names;
+}
+
+/** Looks in a ROM folder for new games and adds them. Unless forced, only when its folders changed. */
+async function romCheck(rf, { force = false } = {}) {
+  if (!exists(rf.path)) return [];
+  if (!force && rf.kind !== 'custom' && !marksChanged(rf.marks, romMarks(rf, (romResults.get(rf.id) || {}).games)) && Date.now() - (rf.lastScan || 0) < 864e5) return [];
+  if (!force && rf.kind === 'custom' && Date.now() - (rf.lastScan || 0) < 6 * 3600e3) return [];
+  const r = await scanRomFolder(rf);
+  return addRomGames(rf, r);
+}
+async function romWatchedCheck(id) {
+  const rf = store.data.romFolders.find((x) => x.id === id);
+  if (!rf || !rf.watch || finding || !exists(rf.path)) return;
+  finding = true;
+  try {
+    const names = await romCheck(rf, { force: true });
+    if (names.length) { checkMissing(); toast(addedText(names)); }
+    changed();
+  } catch (e) { console.error('ROM folder', e); } finally { finding = false; }
+}
+const ROM_LISTS = new Set(['cue', 'gdi', 'm3u', 'ccd', 'mds']);
+/** A change in a ROM folder that could be a new game: a game file, a list of discs, or a folder. */
+function romRelevant(file) {
+  const base = path.basename(String(file));
+  const ext = /\.([a-z0-9]{1,4})$/i.exec(base);
+  return !ext || systems.ROM_EXTS.has(ext[1].toLowerCase()) || ROM_LISTS.has(ext[1].toLowerCase());
+}
+
 /* ---------- playing ---------- */
 
 async function playGame(id, actionId) {
   const g = store.game(id);
   if (!g) throw new Error('Game not found');
   if (uninstalling.has(id)) throw new Error(`${g.name} is being uninstalled`);
-  const rf = g.source === 'emulator' ? store.data.romFolders.find((r) => r.id === g.romFolderId) : null;
   const action = actionId ? (g.actions || []).find((a) => a.id === actionId) : null;
-  const p = launcher.plan(g, rf, action);
+  let p, emuExe = null;
+  if (!action && g.source === 'emulator') { const r = romLaunch(g); p = { kind: 'exe', file: r.file, args: r.args, cwd: r.cwd, admin: false }; emuExe = r.file; }
+  else p = launcher.plan(g, null, action);
   await launcher.start(p, (u) => shell.openExternal(u));
   if (g.notInstalled) { toast(`Steam will install ${g.name}`); return; }
   g.lastPlayed = Date.now();
-  tracker.watch(g, action ? action.exe : rf && rf.emulator);
+  tracker.watch(g, action ? action.exe : emuExe);
   changed();
 }
 
@@ -462,7 +724,7 @@ function onSessionEnd(id, s) {
     g.playtime = (g.playtime || 0) + s.minutes;
     g.lastPlayed = Date.now();
     g.sessions = [...(g.sessions || []), { start: s.start, minutes: s.minutes, outside: !!s.external }].slice(-300);
-    if (store.data.settings.backupAfterPlay && ludusavi.exe()) backupSaves(id, { quiet: true });
+    if (store.data.settings.backupAfterPlay && ludusavi.exe() && g.source !== 'emulator') backupSaves(id, { quiet: true });
   }
   changed();
   if (closedForPlay && !tracker.running().length) {
@@ -520,7 +782,7 @@ const launchArgs = (id) => (app.isPackaged ? '' : `"${app.getAppPath()}" `) + `-
 async function iconFor(g) {
   if (g.exe && exists(g.exe)) return g.exe;
   if (g.iconExe && exists(g.iconExe)) return g.iconExe;
-  if (g.source === 'emulator') { const rf = store.data.romFolders.find((r) => r.id === g.romFolderId); return rf && rf.emulator; }
+  if (g.source === 'emulator') { try { return romLaunch(g).file; } catch { return rackExe(); } }
   if (g.installDir && exists(g.installDir)) {
     try {
       const r = await detect.scan(g.installDir, { maxDepth: 4 });
@@ -777,7 +1039,7 @@ function gameMenu(ids) {
     t.push({ label: 'Open game folder', enabled: exists(dir), click: () => shell.openPath(dir) });
     t.push({ label: 'Create desktop shortcut', enabled: !one.notInstalled && process.platform === 'win32', click: safe(async () => { await createShortcut(one.id); toast(`Shortcut for ${one.name} is on your desktop`); }) });
     t.push({ label: 'Find a cover on Google…', click: () => openPicker(one.id) });
-    if (ludusavi.exe()) t.push({ label: 'Back up saves now', click: safe(() => backupSaves(one.id)) });
+    if (ludusavi.exe() && one.source !== 'emulator') t.push({ label: 'Back up saves now', click: safe(() => backupSaves(one.id)) });
   }
   t.push({ type: 'separator' });
   const allHidden = games.every((g) => g.hidden);
@@ -800,14 +1062,16 @@ function openPicker(id) {
   if (!g) throw new Error('Game not found');
   if (pickerOpen && !pickerOpen.isDestroyed()) { pickerOpen.focus(); return; }
   if (!win) showWindow();
+  // a ROM's cover is its console's box, which is often wider than tall
+  const sy = g.source === 'emulator' && systems.system(g.system);
   const w = picker.open({
-    parent: win, game: g,
+    parent: win, game: g, ...(sy ? { query: `${g.name} ${sy.name} box art`, tall: false } : {}),
     onPick: async (url, ses) => {
       try {
         const file = await covers.download(url, id, (u, o) => ses.fetch(u, o));
         const cur = store.game(id);
         if (!cur) return 'The game is no longer in your library';
-        covers.remove(cur.cover); cur.cover = file; changed();
+        setCover(cur, file); changed();
         toast(`New cover for ${cur.name}`);
         return true;
       } catch (e) { return e.message; }
@@ -815,6 +1079,147 @@ function openPicker(id) {
   });
   pickerOpen = w.win;
   w.win.on('closed', () => { pickerOpen = null; });
+}
+
+/* ---------- starting with Windows ---------- */
+
+const loginArgs = () => (app.isPackaged ? ['--hidden'] : [app.getAppPath(), '--hidden']);
+/** Whether this copy starts with Windows unless you say otherwise: an installed copy, not the portable one or a developer's. */
+const loginItemDefault = () => process.platform === 'win32' && app.isPackaged && !PORTABLE;
+function setLoginItem(on) {
+  if (process.platform !== 'win32') return;
+  // the entry's name is Rack's app id, which the uninstaller removes; enabled turns it back on if
+  // it was switched off in Task Manager
+  try { app.setLoginItemSettings({ openAtLogin: !!on, ...(on ? { enabled: true } : {}), name: APP_ID, path: rackExe(), args: loginArgs() }); } catch (e) { console.error('start with Windows', e); }
+}
+/** Settings shows what Windows will really do: turned off in Task Manager is off. A moved copy gets its entry back. */
+function syncLoginItem() {
+  const s = store.data.settings;
+  if (process.platform !== 'win32' || !s.startWithWindows) return;
+  try {
+    const st = app.getLoginItemSettings({ path: rackExe(), args: loginArgs() });
+    if (!st.openAtLogin) setLoginItem(true);
+    else if (st.executableWillLaunchAtLogin === false) { s.startWithWindows = false; store.save(); }
+  } catch { /* leave it */ }
+}
+
+/* ---------- adding a folder's games straight away ---------- */
+
+let addingFolder = null; // { id, signal }
+const low = (p) => path.normalize(String(p || '')).toLowerCase().replace(/[\\/]+$/, '');
+/**
+ * Asks for a folder, scans it, and adds the games Rack is sure of. Games it isn't sure of wait in
+ * "New games found". The folder joins your scan folders, so new games there are found later too.
+ */
+async function addFolderGames() {
+  if (addingFolder) throw new Error('Rack is already adding the games of a folder');
+  const dir = await pick('folder', { title: 'Choose a folder of games to add' });
+  if (!dir) return { ok: false };
+  let f = store.data.folders.find((x) => low(x.path) === low(dir));
+  if (!f) { f = { id: store.uid(), path: dir }; store.data.folders.push(f); }
+  const signal = { stopped: false };
+  addingFolder = { id: f.id, signal };
+  const send = (p) => { if (win && !win.isDestroyed()) win.webContents.send('addfolder:progress', { id: f.id, path: dir, ...p }); };
+  send({ phase: 'start' });
+  try {
+    const [steamRootNow, epic] = await Promise.all([scan.steamRoot().catch(() => null), scan.scanEpic().catch(() => ({ games: [] }))]);
+    const epicByDir = new Map(epic.games.map((g) => [g.installDir.toLowerCase(), { id: g.sourceId, uri: g.uri, name: g.name }]));
+    const res = await detect.scan(dir, { signal, steamInstalled: !!steamRootNow, epicByDir, notGames: scan.steamNotGame, onProgress: (p) => send({ phase: 'scan', ...p }) });
+    for (const c of res.candidates) c.id = `${f.id}:${c.id}`;
+    folderResults.set(f.id, res.candidates);
+    f.lastScan = Date.now();
+    f.marks = folderMarks(f.path, res.candidates);
+    f.lastCounts = { likely: res.candidates.filter((c) => c.status === 'likely').length, unsure: res.candidates.filter((c) => c.status === 'unsure').length };
+    const names = [];
+    let unsure = 0, have = 0;
+    for (const c of res.candidates) {
+      if (c.status !== 'likely' && c.status !== 'unsure') continue;
+      const key = folderKey(c);
+      const inLib = store.data.games.some((g) => Store.keyOf(g) === key || (g.exe && c.exe && g.exe.toLowerCase() === c.exe.toLowerCase()) || (g.installDir && c.installDir && g.installDir.toLowerCase() === c.installDir.toLowerCase()));
+      if (inLib) { have++; continue; }
+      if (c.status === 'likely') {
+        const ng = await addFound({ source: c.source, sourceId: c.sourceId, uri: c.uri, name: c.name, exe: c.exe, args: c.args, cwd: c.cwd, installDir: c.installDir, steamAppId: c.steamAppId, otherExes: (c.exes || []).map((e) => e.path).filter((p) => p !== c.exe) }, { explicit: true });
+        if (ng) names.push(ng.name);
+        store.data.found = store.data.found.filter((x) => x.key !== key);
+      } else if (!store.data.ignored.includes(key) && !store.data.found.some((x) => x.key === key)) {
+        store.data.found.push({ ...c, key, from: dir, foundAt: Date.now() });
+        unsure++;
+      }
+    }
+    // no PC games, but ROMs: the Add ROMs screen is the place for those
+    let romCount = 0;
+    if (!names.length && !unsure && !have && !isDrive(dir)) {
+      send({ phase: 'roms' });
+      try { romCount = (await roms.scanRoms(dir, { signal })).games.length; } catch { /* not readable */ }
+    }
+    store.data.settings.setupDone = true;
+    checkMissing();
+    changed();
+    return { ok: true, path: dir, added: names.length, names: names.slice(0, 4), unsure, have, roms: romCount, stopped: !!res.stopped };
+  } finally {
+    addingFolder = null;
+    send({ phase: 'done' });
+  }
+}
+
+/* ---------- a ROM game's file, found again ---------- */
+
+async function locateRom(g) {
+  const s = systems.system(g.system);
+  const exts = s ? [...new Set([...s.exts, ...s.shared, 'cue', 'm3u', 'gdi', 'chd', 'zip', '7z'])] : null;
+  const file = await pick('file', { title: `Where is ${g.name}?`, filters: [...(exts ? [{ name: `${s.short} games`, extensions: exts }] : []), { name: 'All files', extensions: ['*'] }] });
+  if (!file) return { ok: false };
+  if (store.data.games.some((x) => x.id !== g.id && x.source === 'emulator' && low(x.rom) === low(file))) throw new Error('That file is another game in your library');
+  // the same game in a new place: its other discs and files moved with it
+  const oldDir = path.dirname(g.rom || ''), newDir = path.dirname(file);
+  const sameName = path.basename(file).toLowerCase() === path.basename(g.rom || '').toLowerCase();
+  const move = (p) => { const rel = path.relative(oldDir, p); return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? path.join(newDir, rel) : p; };
+  g.discs = sameName && g.discs ? g.discs.map(move) : null;
+  g.romFiles = sameName && g.romFiles ? g.romFiles.map(move) : null;
+  g.rom = file; g.sourceId = file;
+  try { fs.unlinkSync(m3uFile(g)); } catch { /* none */ }
+  checkMissing(); changed();
+  return { ok: true };
+}
+
+/* ---------- choosing an emulator ---------- */
+
+/** Adds a program you picked by hand to the emulators Rack knows, when it is one Rack knows how to start. */
+async function rememberEmulator(file) {
+  const e = emus.identify(file);
+  if (!e) return;
+  const list = store.data.emulators.list || [];
+  if (list.some((x) => low(x.exe) === low(file))) return;
+  list.push({ id: e.id, exe: file, ...(e.id === 'retroarch' ? { cores: await emus.coresOf(file) } : {}) });
+  store.data.emulators = { ...store.data.emulators, list };
+  emuCache.at = 0;
+}
+/**
+ * A choice from the Settings menus or a game's page, checked against what main itself offers:
+ * '' for Rack's own pick, 'pick' to choose a program, or one of the options' keys.
+ * Resolves to { id, exe, core? } or null; undefined when you cancelled.
+ */
+async function emuChoice(value, sysId) {
+  if (!value) return null;
+  if (value === 'pick') {
+    const file = await pick('exe', { title: sysId ? `Choose the emulator for ${sysName(sysId)} games` : 'Choose the emulator for this game' });
+    if (!file) return undefined;
+    const e = emus.identify(file);
+    await rememberEmulator(file);
+    if (e && e.id === 'retroarch') {
+      const cores = await emus.coresOf(file);
+      const core = (emus.CORES[sysId] || []).find((c) => cores.includes(c));
+      if (!core) throw new Error(`That RetroArch has no core for ${sysName(sysId)} games yet. In RetroArch, open Online Updater, then Core Downloader, and get one.`);
+      return { id: 'retroarch', exe: file, core };
+    }
+    if (e) return { id: e.id, exe: file };
+    return { id: 'custom', exe: file, args: '"{rom}"' };
+  }
+  const info = sysId ? sysInfo(sysId) : null;
+  const opt = info && info.options.find((o) => o.key === value);
+  if (!opt) throw new Error('That emulator isn’t there any more. Look for emulators again in Settings.');
+  const [id, exe, core] = value.split('|');
+  return id === 'custom' ? { ...(store.data.settings.emulators[sysId] || {}), id, exe } : { id, exe, ...(core ? { core } : {}) };
 }
 
 /* ---------- IPC ---------- */
@@ -826,11 +1231,14 @@ const handle = (ch, fn) => ipcMain.handle(ch, async (_e, ...a) => {
 const EDITABLE = ['name', 'exe', 'args', 'cwd', 'admin', 'description', 'favourite', 'collections', 'status', 'hidden'];
 
 async function pick(kind, opts = {}) {
+  // the end-to-end test of the unpackaged app answers file dialogs from a file: a path, or empty for Cancel
+  if (!app.isPackaged && process.env.RACK_TEST_PICK) { try { return fs.readFileSync(process.env.RACK_TEST_PICK, 'utf8').trim() || null; } catch { return null; } }
   const o = {
     folder: { properties: ['openDirectory'] },
     exe: { properties: ['openFile'], filters: [{ name: 'Programs', extensions: ['exe', 'bat', 'cmd', 'lnk', 'url'] }, { name: 'All files', extensions: ['*'] }] },
     image: { properties: ['openFile'], filters: [{ name: 'Images', extensions: ['jpg', 'jpeg', 'png', 'webp'] }] },
     backup: { properties: ['openFile'], filters: [{ name: 'Rack library backup', extensions: ['rackbackup'] }] },
+    file: { properties: ['openFile'] },
   }[kind];
   const r = await dialog.showOpenDialog(win, { ...o, ...opts });
   return r.canceled || !r.filePaths.length ? null : r.filePaths[0];
@@ -896,7 +1304,7 @@ function registerIpc() {
       removeGame(id);
       return { ok: true, done: true, text: `${g.name} was moved to the Recycle Bin and removed from Rack` };
     } else if (p.method === 'rom') {
-      if (exists(g.rom)) await shell.trashItem(g.rom);
+      for (const f of p.files || [g.rom]) if (exists(f)) await shell.trashItem(f);
       removeGame(id);
       return { ok: true, done: true, text: `${g.name} was moved to the Recycle Bin and removed from Rack` };
     } else throw new Error(p.detail);
@@ -914,6 +1322,7 @@ function registerIpc() {
   });
   handle('game:locate', async (id) => {
     const g = store.game(id);
+    if (g && g.source === 'emulator') return locateRom(g);
     const file = g && await pick('exe');
     if (!file) return { ok: false };
     g.exe = file; g.installDir = path.dirname(file); g.cwd = '';
@@ -926,7 +1335,7 @@ function registerIpc() {
     const g = store.game(id);
     if (!/^https:\/\//.test(url)) throw new Error('Bad link');
     const file = await covers.download(url, id);
-    covers.remove(g.cover); g.cover = file; changed();
+    setCover(g, file); changed();
     return { ok: true };
   });
   handle('game:setCoverFile', async (id) => {
@@ -934,11 +1343,11 @@ function registerIpc() {
     const file = await pick('image');
     if (!file) return { ok: false };
     const name = covers.copyFile(file, id);
-    covers.remove(g.cover); g.cover = name; changed();
+    setCover(g, name); changed();
     return { ok: true };
   });
   handle('game:coverSearch', (id) => { openPicker(id); return { ok: true }; });
-  handle('game:fetchCover', (id) => { const g = store.game(id); if (g) { covers.remove(g.cover); g.cover = null; enqueue(id, 'cover'); changed(); } return { ok: true }; });
+  handle('game:fetchCover', (id) => { const g = store.game(id); if (g) { setCover(g, null); enqueue(id, 'cover'); changed(); } return { ok: true }; });
 
   /* saves */
   handle('saves:preview', async (id) => {
@@ -1014,7 +1423,7 @@ function registerIpc() {
     const s = store.data.settings;
     Object.assign(s, patch);
     if ('theme' in patch || 'darkShade' in patch || 'lightShade' in patch) applyTheme();
-    if ('startWithWindows' in patch) app.setLoginItemSettings({ openAtLogin: !!patch.startWithWindows, path: rackExe(), args: app.isPackaged ? ['--hidden'] : [app.getAppPath(), '--hidden'] });
+    if ('startWithWindows' in patch) setLoginItem(!!patch.startWithWindows);
     if ('keepInTray' in patch) ensureTray();
     if ('sgdbKey' in patch && patch.sgdbKey) fillMissingArt();
     if ('importSteamPlaytime' in patch) refreshSteamHours();
@@ -1135,15 +1544,14 @@ function registerIpc() {
     if (!rf.emulator || !exists(rf.emulator)) throw new Error('Pick the emulator program that opens them');
     const exts = String(rf.exts || '').split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
     if (!exts.length) throw new Error('List the file types, for example .sfc, .smc');
-    const entry = { id: rf.id || store.uid(), path: rf.path, emulator: rf.emulator, args: rf.args || '"{rom}"', exts, label: (rf.label || path.basename(rf.path)).slice(0, 12) };
+    const entry = { id: rf.id || store.uid(), path: rf.path, kind: 'custom', watch: false, assign: {}, emulator: rf.emulator, args: rf.args || '"{rom}"', exts, label: (rf.label || path.basename(rf.path)).slice(0, 12) };
     store.data.romFolders = store.data.romFolders.filter((x) => x.id !== entry.id).concat(entry);
-    const games = await scan.scanRoms(entry);
-    romResults.set(entry.id, games);
-    entry.count = games.length;
+    const r = await scanRomFolder(entry);
+    romPending.add(entry.id);
     changed();
-    return { ok: true, id: entry.id, count: games.length };
+    return { ok: true, id: entry.id, count: r.games.length };
   });
-  handle('scan:romRemove', (id) => { store.data.romFolders = store.data.romFolders.filter((r) => r.id !== id); romResults.delete(id); changed(); return { ok: true }; });
+  handle('scan:romRemove', (id) => { store.data.romFolders = store.data.romFolders.filter((r) => r.id !== id); romResults.delete(id); romPending.delete(id); syncFolderWatch(); changed(); return { ok: true }; });
 
   handle('scan:add', async ({ stores: picked, picks }) => {
     let added = 0;
@@ -1157,7 +1565,14 @@ function registerIpc() {
       const exe = pk.exe && c.exes.some((e) => e.path === pk.exe) ? pk.exe : c.exe;
       await take({ source: c.source, sourceId: c.sourceId, uri: c.uri, name: c.name, exe, args: exe === c.exe ? c.args : '', cwd: exe === c.exe ? c.cwd : '', installDir: c.installDir, steamAppId: c.steamAppId, otherExes: c.exes.map((e) => e.path).filter((p) => p !== exe) });
     }
-    for (const rf of store.data.romFolders) for (const g of romResults.get(rf.id) || await scan.scanRoms(rf)) await take(g);
+    // a ROM folder set up on this screen: its games. Other ROM folders add their own, so games you removed stay removed
+    for (const rid of [...romPending]) {
+      const rf = store.data.romFolders.find((r) => r.id === rid);
+      romPending.delete(rid);
+      if (!rf) continue;
+      const r = romResults.get(rid) || await scanRomFolder(rf);
+      added += (await addRomGames(rf, r, { explicit: true })).length;
+    }
     store.data.found = store.data.found.filter((f) => !store.data.games.some((g) => Store.keyOf(g) === f.key));
     store.data.settings.setupDone = true;
     checkMissing();
@@ -1199,11 +1614,154 @@ function registerIpc() {
     const c = await dialog.showMessageBox(win, { type: 'warning', buttons: ['Replace my library', 'Cancel'], defaultId: 1, cancelId: 1, title: 'Replace your library?', message: `Replace your library with the backup (${lib.games.length} games)?`, detail: 'Your current library is kept as library.before-import.json in Rack’s data folder.' });
     if (c.response !== 0) return { ok: false };
     const data = backups.importLibrary(app.getPath('userData'), file);
-    store.data = { ...store.data, ...data, settings: { ...store.data.settings, ...(data.settings || {}), bounds: store.data.settings.bounds } };
-    for (const g of store.data.games) { g.status = g.status || ''; g.hidden = !!g.hidden; g.actions = g.actions || []; g.genres = g.genres || []; }
-    store.data.found = store.data.found || []; store.data.ignored = store.data.ignored || [];
-    checkMissing(); store.save(true); applyTheme(); changed();
+    // starting with Windows belongs to this PC, like the window's place: a backup from another PC doesn't change it
+    const here = store.data.settings;
+    store.data = Store.normalise({ ...store.data, ...data, settings: { ...here, ...(data.settings || {}), bounds: here.bounds, startWithWindows: here.startWithWindows } });
+    romResults.clear(); romPending.clear();
+    checkMissing(); store.save(true); applyTheme(); syncFolderWatch(); changed();
     return { ok: true, games: store.data.games.length };
+  });
+
+  /* ROMs: pick a folder, see what's in it, add it */
+  let romScanSignal = null, romScanLast = null;
+  handle('roms:pick', async () => {
+    const dir = await pick('folder', { title: 'Choose the folder that holds your ROMs' });
+    return dir ? { ok: true, path: dir } : { ok: false };
+  });
+  handle('roms:scan', async ({ path: dir, assign } = {}) => {
+    if (!dir || !exists(dir)) throw new Error('That folder isn’t there. Is the drive connected?');
+    if (romScanSignal) romScanSignal.stopped = true;
+    const signal = { stopped: false };
+    romScanSignal = signal;
+    const send = (p) => { if (win && !win.isDestroyed()) win.webContents.send('roms:progress', p); };
+    const clean = Object.fromEntries(Object.entries(assign || {}).filter(([k, v]) => typeof k === 'string' && systems.system(v)));
+    let r;
+    try {
+      [r] = await Promise.all([
+        roms.scanRoms(dir, { assign: clean, signal, onProgress: (p) => send({ phase: 'files', ...p }) }),
+        emulatorsNow().then(() => emulatorsNear(dir)).catch(() => []),
+      ]);
+    } finally { if (romScanSignal === signal) romScanSignal = null; }
+    romScanLast = { path: dir, assign: clean, result: r };
+    const counts = roms.countBySystem(r.games);
+    const existing = store.data.romFolders.find((f) => low(f.path) === low(dir));
+    // games here already, and, in a folder you added before, games you removed: neither is added again
+    const inLib = new Set(store.data.games.filter((g) => g.source === 'emulator').map((g) => low(g.rom)));
+    if (existing) for (const x of r.games) if (store.data.ignored.includes(Store.keyOf({ source: 'emulator', sourceId: x.rom }))) inLib.add(low(x.rom));
+    const extOf = (n) => (/\.([a-z0-9]+)$/i.exec(n) || [])[1] || '';
+    return {
+      ok: true, path: dir, existing: existing ? { id: existing.id, skip: existing.skip || [], watch: existing.watch !== false } : null,
+      dirs: r.dirs, stopped: r.stopped, total: r.games.length,
+      systems: Object.keys(counts).sort((a, b) => sysName(a).localeCompare(sysName(b))).map((id) => ({
+        ...sysInfo(id, counts[id]),
+        have: r.games.filter((x) => x.system === id && inLib.has(low(x.rom))).length,
+        sample: r.games.filter((x) => x.system === id).slice(0, 3).map((x) => x.name),
+      })),
+      unknown: r.unknown.map((u) => ({
+        dir: u.dir, rel: path.relative(dir, u.dir) || path.basename(dir), files: u.files, sample: u.sample, chosen: clean[u.dir] || '',
+        choices: systems.SYSTEMS.filter((sy) => u.sample.some((f) => systems.accepts(sy.id, extOf(f).toLowerCase()))).map((sy) => ({ id: sy.id, name: sy.name })),
+      })),
+      // folders you placed by hand before stay placed, though the scan now finds nothing unknown in them
+      placed: Object.entries(clean).map(([d, id]) => ({ dir: d, rel: path.relative(dir, d) || path.basename(dir), system: id, name: sysName(id) })),
+    };
+  });
+  handle('roms:stop', () => { if (romScanSignal) romScanSignal.stopped = true; return { ok: true }; });
+  handle('roms:add', async ({ path: dir, assign, skip, watch } = {}) => {
+    if (!dir || !exists(dir)) throw new Error('That folder isn’t there. Is the drive connected?');
+    const clean = Object.fromEntries(Object.entries(assign || {}).filter(([k, v]) => typeof k === 'string' && systems.system(v)));
+    let rf = store.data.romFolders.find((f) => low(f.path) === low(dir));
+    const existed = !!rf;
+    if (!rf) { rf = { id: store.uid(), path: dir }; store.data.romFolders.push(rf); }
+    Object.assign(rf, { kind: 'auto', assign: clean, skip: (Array.isArray(skip) ? skip : []).filter((x) => systems.system(x)), watch: watch !== false });
+    romPending.delete(rf.id);
+    // the scan the screen just showed, unless the folder's placing changed since
+    const last = romScanLast && low(romScanLast.path) === low(dir) && JSON.stringify(romScanLast.assign) === JSON.stringify(clean) ? romScanLast.result : null;
+    let r;
+    if (last) {
+      r = last;
+      romResults.set(rf.id, r);
+      Object.assign(rf, { lastScan: Date.now(), counts: roms.countBySystem(r.games), count: r.games.length, unknown: r.unknown.length });
+      rf.marks = romMarks(rf, r.games);
+    } else r = await scanRomFolder(rf);
+    // a folder you add brings back games of it you removed before; saving a folder you have doesn't
+    const names = await addRomGames(rf, r, { explicit: !existed });
+    romScanLast = null;
+    store.data.settings.setupDone = true;
+    syncFolderWatch(); checkMissing(); changed();
+    return { ok: true, id: rf.id, added: names.length };
+  });
+  handle('roms:rescan', async (id) => {
+    const rf = store.data.romFolders.find((r) => r.id === id);
+    if (!rf) throw new Error('Folder not found');
+    if (!exists(rf.path)) throw new Error(`${rf.path} is not reachable. Is the drive connected?`);
+    const r = await scanRomFolder(rf);
+    const names = await addRomGames(rf, r);
+    checkMissing(); changed();
+    return { ok: true, added: names.length, total: r.games.length, unknown: r.unknown.length };
+  });
+  handle('roms:watch', (id, on) => {
+    const rf = store.data.romFolders.find((r) => r.id === id);
+    if (!rf) return { ok: false };
+    rf.watch = !!on;
+    syncFolderWatch(); changed();
+    if (rf.watch) setTimeout(() => romWatchedCheck(id), 300);
+    return { ok: true };
+  });
+
+  /* emulators */
+  handle('emu:set', async (sysId, value) => {
+    if (!systems.system(sysId)) throw new Error('Unknown console');
+    const v = await emuChoice(value, sysId);
+    if (v === undefined) return { ok: false };
+    if (v) store.data.settings.emulators[sysId] = v; else delete store.data.settings.emulators[sysId];
+    changed();
+    return { ok: true };
+  });
+  handle('emu:args', (sysId, args) => {
+    const c = store.data.settings.emulators[sysId];
+    if (!c || c.id !== 'custom') return { ok: false };
+    c.args = String(args || '').slice(0, 400) || '"{rom}"';
+    changed();
+    return { ok: true };
+  });
+  handle('emu:game', async (id, value) => {
+    const g = store.game(id);
+    if (!g || g.source !== 'emulator') throw new Error('Game not found');
+    const v = await emuChoice(value, g.system);
+    if (v === undefined) return { ok: false };
+    if (v) g.emu = v; else delete g.emu;
+    changed();
+    return { ok: true };
+  });
+  handle('emu:refresh', async () => { const list = await searchEmulators(); return { ok: true, found: list.length }; });
+  handle('emu:info', (ids) => (Array.isArray(ids) ? ids.slice(0, 60) : []).map((id) => sysInfo(id)).filter(Boolean));
+
+  /* the Add game menu on the top bar */
+  handle('app:addMenu', (at) => {
+    if (!win || win.isDestroyed()) return { ok: false };
+    Menu.buildFromTemplate([
+      // the page asks for the folder's games itself, so it can show the progress and the result
+      { label: 'Add games from a folder…', click: () => sendMenu('addFolder') },
+      { label: 'Add ROMs…', click: () => sendMenu('go', { view: 'roms' }) },
+      { type: 'separator' },
+      { label: 'Add one game by hand…', click: () => sendMenu('addManual') },
+    ]).popup({ window: win, x: Math.round(Number(at && at.x) || 0), y: Math.round(Number(at && at.y) || 0) });
+    return { ok: true };
+  });
+  handle('games:addFolder', () => addFolderGames());
+  handle('games:addFolderStop', () => { if (addingFolder) addingFolder.signal.stopped = true; return { ok: true }; });
+
+  /* the one-time offer of 1.4's new defaults to copies that had other settings */
+  handle('offer:defaults', (accept) => {
+    const s = store.data.settings;
+    if (accept) {
+      if (s.wallpaper.source === 'off') s.wallpaper.source = 'art';
+      if (loginItemDefault() && !s.startWithWindows) { s.startWithWindows = true; setLoginItem(true); }
+      fillHeroes();
+    }
+    s.offers.defaults14 = 'done';
+    changed();
+    return { ok: true };
   });
 
   /* updates */
@@ -1213,7 +1771,7 @@ function registerIpc() {
   handle('pick', (kind) => pick(kind));
   handle('app:openData', () => shell.openPath(app.getPath('userData')));
   handle('app:openUrl', (url) => {
-    if (!/^https:\/\/((www\.)?steamgriddb\.com|steamcommunity\.com\/dev\/apikey|github\.com\/(Hexnova-Nepal\/rack|mtkennerly\/ludusavi))(\/|$)/.test(url)) throw new Error('Not allowed');
+    if (!/^https:\/\/((www\.)?steamgriddb\.com|steamcommunity\.com\/dev\/apikey|github\.com\/(Hexnova-Nepal\/rack|mtkennerly\/ludusavi))(\/|$)/.test(url) && !emus.SITES.includes(url)) throw new Error('Not allowed');
     return shell.openExternal(url);
   });
   handle('app:quit', () => { quitting = true; app.quit(); return { ok: true }; });
@@ -1236,6 +1794,13 @@ function handleArgs(argv) {
 app.whenReady().then(async () => {
   Menu.setApplicationMenu(null);
   store = new Store(app.getPath('userData'));
+  // a new copy: starts with Windows, in the tray, when it is an installed copy. The portable one and
+  // a developer's copy don't, unless you turn it on in Settings
+  if (store.isNew) {
+    if (loginItemDefault()) setLoginItem(true); else store.data.settings.startWithWindows = false;
+    store.save(true);
+  } else syncLoginItem();
+  boxart = new BoxArt({ fetch: (u, o) => net.fetch(u, o), dir: path.join(app.getPath('userData'), 'boxart') });
   covers = new Covers({
     fetch: (u, o) => net.fetch(u, o), coverDir: store.coverDir, heroDir: store.heroDir,
     imageSize: (buf) => { try { const i = nativeImage.createFromBuffer(buf); return i.isEmpty() ? null : i.getSize(); } catch { return null; } },
@@ -1292,6 +1857,9 @@ app.whenReady().then(async () => {
   syncFolderWatch();
   refreshSteamHours().then(fillMissingArt);
   setTimeout(fillHeroes, 8000);
+  setTimeout(() => fillRatios().catch(() => {}), 5000);
+  // ROM games need to know where the emulators are: look again once a week, quietly
+  setTimeout(() => { if (store.data.romFolders.some((r) => r.kind !== 'custom') || store.data.games.some((g) => g.system)) emulatorsNow().catch(() => {}); }, 20000);
   if (store.data.settings.steamApiKey && Date.now() - (store.data.settings.ownedAt || 0) > 12 * 3600 * 1000) refreshOwned().catch(() => {});
   setTimeout(() => { if (store.data.settings.setupDone) findNew(); }, 15000);
   setInterval(() => findNew(), 30 * 60000);

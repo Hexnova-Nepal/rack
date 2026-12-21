@@ -9,7 +9,11 @@ const DEFAULT = {
   games: [],
   collections: [],
   folders: [],      // folders the user scans: [{ id, path, lastScan, marks, watch }]; watch: add the games that appear there
-  romFolders: [],   // [{ id, path, emulator, args, exts: [], label }]
+  // ROM folders: [{ id, path, kind, watch, assign, systems, lastScan, counts }]. kind 'auto': Rack works out
+  // each game's console and emulator. kind 'custom' (folders from before 1.4): one emulator for the
+  // whole folder, with emulator, args, exts and label set by you
+  romFolders: [],
+  emulators: { at: 0, list: [] }, // emulators found on this PC: [{ id, exe, cores? }]
   ignored: [],      // games the user removed or dismissed, so automatic finding doesn't bring them back: ['steam:620', 'exe:d:\\games\\x\\x.exe']
   found: [],        // new games found in the background, waiting for review
   settings: {
@@ -25,7 +29,7 @@ const DEFAULT = {
     effects: 'full',            // full | low: low turns off blur behind panels and fades, for slower PCs
     view: 'covers',             // covers | list
     sgdbKey: '',
-    startWithWindows: false,
+    startWithWindows: true,     // new copies start with Windows (hidden, in the tray); main turns it off where it can't
     keepInTray: true,
     trackOutside: true,
     whilePlaying: 'close',      // close | minimize | nothing
@@ -46,7 +50,7 @@ const DEFAULT = {
     quickKey: 'Ctrl+Alt+Space', // the quick-launch shortcut; '' is off
     // the picture behind the app's screens
     wallpaper: {
-      source: 'off',            // off | pictures | art | both
+      source: 'art',            // off | pictures | art | both
       folder: '',               // your pictures
       every: 15,                // minutes between pictures; 0 keeps one
       byTime: false,            // different pictures for each part of the day
@@ -62,6 +66,8 @@ const DEFAULT = {
     desktop: null,              // games placed on the Home desktop: [{ id, c, r }] grid cells; null until you place one
     rackCount: 7,               // cartridges on the rack, 3 to 12
     rackPins: [],               // games kept on the rack, by slot from the front; null is an empty slot
+    emulators: {},              // your emulator for a console: { psx: { id, exe, core?, args? } }; none set means Rack picks
+    offers: {},                 // one-time offers: { defaults14: 'pending' | 'done' }
   },
 };
 
@@ -81,28 +87,54 @@ class Store {
   }
 
   load() {
-    const fresh = JSON.parse(JSON.stringify(DEFAULT));
     for (const f of [this.file, this.file + '.bak']) {
-      try {
-        const d = JSON.parse(fs.readFileSync(f, 'utf8'));
-        const ds = d.settings || {}, dw = ds.wallpaper || {};
-        const out = {
-          ...fresh, ...d,
-          settings: {
-            ...fresh.settings, ...ds,
-            sources: { ...fresh.settings.sources, ...(ds.sources || {}) },
-            wallpaper: { ...fresh.settings.wallpaper, ...dw, times: { ...fresh.settings.wallpaper.times, ...(dw.times || {}) } },
-          },
-        };
-        // an existing library has been set up already
-        if (d.settings && d.settings.setupDone === undefined && ((d.games || []).length || (d.folders || []).length || (d.romFolders || []).length)) out.settings.setupDone = true;
-        for (const g of out.games) {
-          g.status = g.status || ''; g.hidden = !!g.hidden; g.actions = g.actions || []; g.genres = g.genres || [];
-        }
-        return out;
-      } catch { /* try the backup, then start fresh */ }
+      try { this.isNew = false; return Store.normalise(JSON.parse(fs.readFileSync(f, 'utf8'))); } catch { /* try the backup, then start fresh */ }
     }
+    this.isNew = true; // no library yet: a new copy of Rack
+    const fresh = JSON.parse(JSON.stringify(DEFAULT));
+    fresh.settings.offers.defaults14 = 'done';
     return fresh;
+  }
+
+  /**
+   * A library from disk or a backup, from any version of Rack, filled in with what this version
+   * expects. Settings that are new keep the value the library had before they existed.
+   */
+  static normalise(d) {
+    const fresh = JSON.parse(JSON.stringify(DEFAULT));
+    const ds = d.settings || {}, dw = ds.wallpaper || {};
+    const out = {
+      ...fresh, ...d,
+      settings: {
+        ...fresh.settings, ...ds,
+        sources: { ...fresh.settings.sources, ...(ds.sources || {}) },
+        wallpaper: { ...fresh.settings.wallpaper, ...dw, times: { ...fresh.settings.wallpaper.times, ...(dw.times || {}) } },
+        emulators: { ...(ds.emulators || {}) },
+        offers: { ...(ds.offers || {}) },
+      },
+    };
+    for (const k of ['games', 'collections', 'folders', 'romFolders', 'ignored', 'found']) if (!Array.isArray(out[k])) out[k] = [];
+    if (!out.emulators || !Array.isArray(out.emulators.list)) out.emulators = { at: 0, list: [] };
+    // an existing library has been set up already
+    if (d.settings && d.settings.setupDone === undefined && (out.games.length || out.folders.length || out.romFolders.length)) out.settings.setupDone = true;
+    // 1.4 turned the artwork wallpaper and starting with Windows on for new copies. A library from
+    // before keeps what it had, and Rack offers both once
+    if (ds.startWithWindows === undefined) out.settings.startWithWindows = false;
+    if (dw.source === undefined) out.settings.wallpaper.source = 'off';
+    if (!out.settings.offers.defaults14) {
+      const s = out.settings;
+      out.settings.offers.defaults14 = s.startWithWindows && s.wallpaper.source !== 'off' ? 'done' : 'pending';
+    }
+    // ROM folders from before 1.4 keep their own emulator
+    for (const r of out.romFolders) {
+      if (!r.kind) r.kind = r.emulator ? 'custom' : 'auto';
+      if (r.watch === undefined) r.watch = r.kind === 'auto';
+      if (!r.assign || typeof r.assign !== 'object') r.assign = {};
+    }
+    for (const g of out.games) {
+      g.status = g.status || ''; g.hidden = !!g.hidden; g.actions = g.actions || []; g.genres = g.genres || []; g.collections = g.collections || [];
+    }
+    return out;
   }
 
   /** Writes soon, not on every change; a temp file and a rename keep a crash from leaving half a library. */
@@ -131,8 +163,10 @@ class Store {
 
   /** Adds a game unless the same one is already here; returns the stored game. */
   addGame(g) {
+    // a ROM's id is its file's path, and Windows doesn't mind the letter case of paths
+    const sameId = (a, b) => (g.source === 'emulator' ? String(a).toLowerCase() === String(b).toLowerCase() : a === b);
     const same = this.data.games.find((x) =>
-      (g.source && g.sourceId && x.source === g.source && x.sourceId === g.sourceId) ||
+      (g.source && g.sourceId && x.source === g.source && sameId(x.sourceId, g.sourceId)) ||
       (!g.uri && g.exe && x.exe && x.exe.toLowerCase() === g.exe.toLowerCase() && !g.rom));
     if (same) return { game: same, added: false };
     const game = {
@@ -145,6 +179,8 @@ class Store {
       status: '', hidden: false, actions: [], genres: [], year: null, developer: '', notInstalled: !!g.notInstalled,
       otherExes: g.otherExes || [], iconExe: g.iconExe || '',
     };
+    // a ROM: its console, every disc, every file that belongs to it, and the region its name says
+    if (g.system) Object.assign(game, { system: g.system, discs: g.discs || null, romFiles: g.romFiles || null, region: g.region || '' });
     this.data.games.push(game);
     return { game, added: true };
   }

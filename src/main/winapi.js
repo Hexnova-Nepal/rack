@@ -27,6 +27,8 @@ function load() {
       QueryName: k32.func('bool __stdcall QueryFullProcessImageNameW(RACK_HANDLE h, uint32_t flags, _Out_ uint8_t *buf, _Inout_ uint32_t *size)'),
       CloseHandle: k32.func('bool __stdcall CloseHandle(RACK_HANDLE h)'),
       ShellExecute: sh32.func('intptr_t __stdcall ShellExecuteW(void *hwnd, const char16_t *op, const char16_t *file, const char16_t *params, const char16_t *dir, int show)'),
+      GetLogicalDrives: k32.func('uint32_t __stdcall GetLogicalDrives()'),
+      GetDriveType: k32.func('uint32_t __stdcall GetDriveTypeW(const char16_t *root)'),
       HANDLE,
     };
     try {
@@ -147,4 +149,32 @@ function toFront(handle) {
   } catch { return null; }
 }
 
-module.exports = { running, open, toFront, available: () => !!load(), quoteArg, loadError: null };
+const DRIVE_FIXED = 3;
+/**
+ * This PC's own drives, as ['C:\\', 'D:\\']. Network, removable and CD drives are left out: reading
+ * them can be slow, or wake a disc. [] when not on Windows.
+ */
+function fixedDrives() {
+  const a = load();
+  if (a) {
+    try {
+      const mask = a.GetLogicalDrives(), out = [];
+      for (let i = 0; i < 26; i++) {
+        if (!(mask & (1 << i))) continue;
+        const root = `${String.fromCharCode(65 + i)}:\\`;
+        if (a.GetDriveType(root) === DRIVE_FIXED) out.push(root);
+      }
+      return Promise.resolve(out);
+    } catch { /* ask PowerShell */ }
+  }
+  if (process.platform !== 'win32') return Promise.resolve([]);
+  return new Promise((resolve) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', "[IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' } | ForEach-Object { $_.Name }"],
+      { windowsHide: true, timeout: 20000 }, (err, out) => {
+        const list = err ? [] : String(out).split(/\r?\n/).map((x) => x.trim()).filter((x) => /^[a-z]:\\$/i.test(x));
+        resolve(list.length ? list : [`${(process.env.SystemDrive || 'C:').replace(/\\$/, '')}\\`]);
+      });
+  });
+}
+
+module.exports = { running, open, toFront, fixedDrives, available: () => !!load(), quoteArg, loadError: null };

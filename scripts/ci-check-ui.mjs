@@ -47,6 +47,18 @@ for (let i = 0; i < 30; i++) {
 console.log('interface:', JSON.stringify(ui));
 const app = await run('window.rack.state().then((s) => s.app)');
 console.log('app:', JSON.stringify(app));
+// 1.4's defaults for a new copy, and the emulator search on a real Windows PC (its drives, its installed programs)
+const defaults = await run('window.rack.state().then((s) => ({ boot: s.settings.startWithWindows, wall: s.settings.wallpaper.source, offer: s.settings.offers.defaults14 }))');
+console.log('defaults:', JSON.stringify(defaults));
+const t0 = Date.now();
+const emu = await run('window.rack.emuRefresh()');
+console.log('emulator search:', JSON.stringify(emu), `${((Date.now() - t0) / 1000).toFixed(1)} s`);
+await run(`window.rack.state().then(() => document.querySelector('#rail [data-act="go"][data-view="scan"]').click())`);
+await sleep(800);
+await run(`document.querySelector('#view [data-act="go"][data-view="roms"]').click()`);
+await sleep(800);
+const roms = await run(`(document.querySelector('#view h1') || {}).textContent || ''`);
+console.log('Add ROMs screen:', roms);
 
 // Play stats draws, and the quick-launch window opens with its shortcut registered
 await run(`document.querySelector('#rail [data-act="go"][data-view="stats"]').click()`);
@@ -87,5 +99,8 @@ if (stats !== 'Play stats') fail('The Play stats screen did not draw');
 if (!quick) fail('The quick-launch window did not open');
 if (!quickText.trim()) fail('The quick-launch window opened but drew nothing');
 if (app.windows && app.quickKeyOk === false) fail('Windows refused the quick-launch shortcut');
+if (!defaults.boot || defaults.wall !== 'art' || defaults.offer !== 'done') fail(`A new copy should start with Windows and show games’ artwork: ${JSON.stringify(defaults)}`);
+if (!emu || emu.error || !emu.ok) fail(`The emulator search failed: ${JSON.stringify(emu)}`);
+if (roms !== 'Add ROMs') fail('The Add ROMs screen did not draw');
 if (errors.length) fail('Errors in the page:\n' + errors.join('\n'));
 console.log('Rack’s window and interface work');

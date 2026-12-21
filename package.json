@@ -1,7 +1,7 @@
 {
   "name": "rack",
   "productName": "Rack",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "A game launcher for Windows: Steam, Epic, GOG, Ubisoft, EA, Battle.net, Xbox, folders and emulators.",
   "main": "src/main/main.js",
   "author": {
@@ -13,11 +13,13 @@
   "scripts": {
     "start": "electron .",
     "test": "node test/run.js",
+    "test:ui": "node test/ui/run.mjs",
     "dist": "electron-builder --win --publish never"
   },
   "devDependencies": {
     "electron": "^44.7.2",
-    "electron-builder": "^26.15.3"
+    "electron-builder": "^26.15.3",
+    "playwright-core": "^1.66.1"
   },
   "build": {
     "appId": "app.rack.launcher",

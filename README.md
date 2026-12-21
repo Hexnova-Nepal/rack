@@ -1,6 +1,6 @@
 # Rack
 
-A game launcher for Windows. It finds your games from Steam, Epic, GOG, Ubisoft Connect, the EA app, Battle.net and the Xbox app, scans any folder or drive for the rest, fetches covers, and times how long you play, even when you start a game from somewhere else.
+A game launcher for Windows. It finds your games from Steam, Epic, GOG, Ubisoft Connect, the EA app, Battle.net and the Xbox app, scans any folder or drive for the rest, adds your ROMs with the emulators you have, fetches covers, and times how long you play, even when you start a game from somewhere else.
 
 ## Install
 
@@ -14,8 +14,9 @@ The files aren't code-signed yet, so Windows SmartScreen may say "Windows protec
 ## What it does
 
 - **Finds games** from seven stores on its own, and checks for new ones while it runs. Scanning a folder or drive recognises games by what's inside their folders: store files, game engines (Unity, Unreal, Godot, GameMaker, Ren'Py, RPG Maker, Source), and what each program says about itself. Installers, tools and ordinary apps are skipped.
-- **ROM folders** with the emulator of your choice.
-- **Times your play** from the tray, by watching for programs inside each game's folder. It uses direct Windows calls, not background PowerShell.
+- **ROMs**: pick your ROMs folder once. Rack works out each game's console (36 of them, from the NES to the PlayStation 3), finds the emulators on your PC (RetroArch with its cores, DuckStation, PCSX2, Dolphin, PPSSPP and 28 more), and adds the games with box art from the libretro collection. A game on several discs shows once, and new ROMs in the folder are added by themselves. You can choose the emulator for each console, or for one game.
+- **Add a folder's games straight away** from the Add games menu: the games Rack is sure of are added at once, the others wait for you.
+- **Times your play** from the tray, by watching for programs inside each game's folder. It uses direct Windows calls, not background PowerShell. Rack starts with Windows, hidden in the tray, so nothing goes untimed; turn this off in Settings.
 - **Covers** from Steam and SteamGridDB, or picked from Google Images inside Rack.
 - **Library tools**:
   - favourites, collections and play status;
@@ -43,6 +44,7 @@ You need Node.js 20 or later.
 npm install
 npm start          # run it in development
 npm test           # unit tests; the Windows-only ones run on Windows
+npm run test:ui    # interface tests in Chromium (set CHROME_PATH if Playwright's isn't installed)
 npm run dist       # build the installer and the portable .exe into dist/
 ```
 
@@ -64,7 +66,12 @@ When that version has no release yet, the workflow tests, builds, signs (once Si
 | `src/main/main.js` | Starts the app, the window, the tray, menus, and every request the interface can make |
 | `src/main/winapi.js` | Direct Windows calls: the list of running programs, and starting programs |
 | `src/main/launch.js` | Works out how to start each game, and times play by watching running programs |
-| `src/main/scan.js` | Steam, Epic and GOG games, and ROM folders |
+| `src/main/scan.js` | Steam, Epic and GOG games, and ROM folders that use one emulator for every file |
+| `src/main/systems.js` | The consoles Rack knows: their file types, folder names and box art collections |
+| `src/main/roms.js` | Finds ROMs in a folder and works out each one's console, from its file type, its folder or the disc's own header; groups discs into one game |
+| `src/main/emulators.js` | The emulators Rack knows, where to find them, which one each console uses, and how to start a game with it |
+| `src/main/boxart.js` | Box art for ROM games from the libretro thumbnail collection |
+| `src/main/imagesize.js` | A picture's width and height, from its first bytes |
 | `src/main/stores.js` | Ubisoft Connect, EA app, Battle.net and Xbox app games; Steam games you own |
 | `src/main/detect.js` | Finds games in any folder or drive by what is inside their folders |
 | `src/main/pe.js` | Reads a .exe's version info and imported DLLs |
@@ -81,14 +88,17 @@ When that version has no release yet, the workflow tests, builds, signs (once Si
 | `src/main/vdf.js` | Reads Steam's .vdf and .acf files |
 | `src/preload.js` | The bridge between the interface and the main process |
 | `src/renderer/` | The interface: `app.js`, `styles.css`, `themes.js`, fonts, and the rack figure in `vendor/`; `stats.mjs` adds up play time; `quick.html`, `quick.js` and `match.mjs` are the quick-launch box |
-| `test/run.js` | Unit tests, with small real .exe files in `test/fixtures/bin` |
+| `build/installer.nsh` | An addition to the installer: uninstalling removes Rack from the programs Windows starts |
+| `test/run.js` | Unit tests, with small real .exe files in `test/fixtures/bin`, and ROMs and discs built in the test |
+| `test/ui/` | Interface tests in Chromium, with a stand-in for the main process (`npm run test:ui`) |
+| `test/app/e2e.mjs` | The real app under Electron, end to end (`xvfb-run -a node test/app/e2e.mjs` on Linux) |
 
 ## Data
 
 - Installed version: `%APPDATA%\Rack`.
 - Portable version: a `Rack Data` folder next to the .exe.
 
-Uninstalling Rack keeps your data. Rack sends nothing about you anywhere; [CODE_SIGNING.md](CODE_SIGNING.md#privacy) lists the services it contacts.
+Uninstalling Rack keeps your data, and takes Rack out of the programs Windows starts. Rack sends nothing about you anywhere; [CODE_SIGNING.md](CODE_SIGNING.md#privacy) lists the services it contacts.
 
 ## Known limits
 
@@ -105,6 +115,11 @@ Uninstalling Rack keeps your data. Rack sends nothing about you anywhere; [CODE_
 - A folder on a network share, or a whole drive, is not watched file by file; its new games are added within half an hour.
 - A folder that adds games by itself checks once its files have been still for 45 seconds. A download that stalls for longer than that can be added before it has finished; it works once the download completes.
 - Small cover copies are made for JPEG and PNG covers. WebP, GIF and AVIF covers are drawn at full size.
+- ROMs: arcade games (MAME, FinalBurn) and computers (DOS, Amiga, C64) aren't recognised yet. A folder of their files can still use "Use one emulator for a folder of any file type" on the Scan screen.
+- ROMs: Rack can't download emulators, BIOS files or Switch keys for you. It links to each emulator's own site.
+- ROMs: a disc image whose console Rack can't read (a .chd or .iso in a folder whose name doesn't say) waits for you to choose its console on the Add ROMs screen.
+- ROMs: box art comes from the libretro collection, matched by name. A game named differently from No-Intro and Redump may get no box art, or another region's; change it on its page.
+- Emulators are found where they are usually kept (Program Files, your Downloads, Desktop and Documents, folders named Emulators or Emulation, EmuDeck, Scoop, WinGet, Steam). One kept elsewhere: choose it in Settings › Emulators.
 - No controller mode yet.
 
 ## Licence
